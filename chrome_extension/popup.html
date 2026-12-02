@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="mn">
+<head>
+  <meta charset="utf-8" />
+  <title>MYTOON Video & SRT Capture</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 380px;
+      background: #0B0D13;
+      color: #F1F5F9;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      padding: 14px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #222736;
+      margin-bottom: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; }
+    .brand-title { font-size: 14px; font-weight: 700; color: #fff; }
+    .brand-sub { font-size: 10px; font-weight: 700; color: #E61919; letter-spacing: 0.5px; }
+    .badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #171B26;
+      border: 1px solid #222736;
+    }
+    .badge.ok { color: #34D399; background: #12261E; border-color: #065F46; }
+    .badge.off { color: #F87171; background: #2F1215; border-color: #7F1D1D; }
+    .section {
+      background: #12151E;
+      border: 1px solid #222736;
+      border-radius: 10px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .sec-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: #94A3B8;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .list { max-height: 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+    .item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #090B10;
+      border: 1px solid #1E2433;
+      border-radius: 7px;
+      padding: 7px 8px;
+      font-size: 11px;
+    }
+    .item input { accent-color: #E61919; cursor: pointer; }
+    .item-info { flex: 1; min-width: 0; }
+    .item-label { font-weight: 600; color: #F1F5F9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .item-url { font-size: 10px; color: #64748B; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .empty { font-size: 11px; color: #64748B; padding: 6px 2px; line-height: 1.4; }
+    .actions { display: flex; gap: 8px; margin-top: 10px; }
+    button {
+      border: none;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { flex: 1; background: #E61919; color: #fff; }
+    .btn-srt { flex: 1; background: #059669; color: #fff; }
+    .btn-ghost {
+      background: #171B26;
+      color: #CBD5E1;
+      border: 1px solid #2E364A;
+      padding: 6px 10px;
+      font-size: 11px;
+    }
+    #status {
+      margin-top: 10px;
+      font-size: 11px;
+      color: #94A3B8;
+      min-height: 16px;
+      line-height: 1.4;
+    }
+    #status.ok { color: #34D399; }
+    #status.err { color: #F87171; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <div>
+        <div class="brand-title">MYTOON VIDEO STUDIO</div>
+        <div class="brand-sub">CHROME SRT &amp; VIDEO CAPTURE</div>
+      </div>
+    </div>
+    <span id="appBadge" class="badge">Шалгаж байна...</span>
+  </div>
+
+  <div class="section">
+    <div class="sec-title">
+      <span>📝 ОЛДСОН ХАДМАЛУУД (.VTT / .SRT / .ASS)</span>
+      <span id="subCount">0</span>
+    </div>
+    <div id="subList" class="list"></div>
+  </div>
+
+  <div class="section">
+    <div class="sec-title">
+      <span>🎬 ОЛДСОН ВИДЕО УРСГАЛ (.M3U8 / .MP4)</span>
+      <span id="vidCount">0</span>
+    </div>
+    <div id="vidList" class="list"></div>
+  </div>
+
+  <div class="actions">
+    <button id="sendSrtBtn" class="btn-srt" disabled>📝 Зөвхөн SRT илгээх</button>
+    <button id="sendAllBtn" class="btn-primary" disabled>🚀 Видео + SRT илгээх</button>
+  </div>
+
+  <div class="actions" style="margin-top: 6px;">
+    <button id="refreshBtn" class="btn-ghost" style="flex:1;">🔄 Дахин шалгах</button>
+    <button id="clearBtn" class="btn-ghost">Цэвэрлэх</button>
+  </div>
+
+  <div id="status">Видеогоо Play + CC (хадмал) дарахад энд автоматаар гарч ирнэ.</div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
