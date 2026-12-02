@@ -89,10 +89,13 @@ def resource_path(relative_path: str) -> str:
 
 
 class VideoDownloaderGUI(ctk.CTk):
-    def __init__(self):
+    def __init__(self, allow_home: bool = False):
         self._ui_queue: queue.Queue = queue.Queue()
+        self.allow_home = allow_home
+        self.return_to_home = False
+        self._closing = False
         super().__init__()
-        super().after(30, self._drain_ui_queue)
+        self._drain_after_id = super().after(30, self._drain_ui_queue)
 
         self.title("MYTOON Video Studio — Video & SRT Downloader")
         self.geometry("1260x860")
@@ -161,6 +164,8 @@ class VideoDownloaderGUI(ctk.CTk):
         return None
 
     def _drain_ui_queue(self):
+        if getattr(self, "_closing", False):
+            return
         try:
             for _ in range(100):
                 ms, func, args = self._ui_queue.get_nowait()
@@ -173,11 +178,12 @@ class VideoDownloaderGUI(ctk.CTk):
                         print(f"[UI Queue Error] {ui_err}", file=sys.stderr)
         except queue.Empty:
             pass
-        try:
-            if self.winfo_exists():
-                super().after(30, self._drain_ui_queue)
-        except Exception:
-            pass
+        if not getattr(self, "_closing", False):
+            try:
+                if self.winfo_exists():
+                    self._drain_after_id = super().after(30, self._drain_ui_queue)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Settings Persistence
@@ -224,15 +230,48 @@ class VideoDownloaderGUI(ctk.CTk):
             pass
 
     def on_close(self):
+        self._closing = True
+        aid = getattr(self, "_drain_after_id", None)
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
+            except Exception:
+                pass
+            self._drain_after_id = None
         self.save_settings()
         self.cancel_event.set()
         self.capture_stop_event.set()
-        if getattr(self, "_bridge_server", None) is not None:
+        srv = getattr(self, "_bridge_server", None)
+        if srv is not None:
             try:
-                self._bridge_server.shutdown()
+                srv.shutdown()
             except Exception:
                 pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+            self._bridge_server = None
+        try:
+            for aid in self.tk.splitlist(self.tk.call("after", "info")):
+                try:
+                    self.tk.call("after", "cancel", aid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         self.destroy()
+
+    def go_home(self):
+        if self.working or self.capturing:
+            ok = messagebox.askyesno(
+                "Үндсэн цэс рүү буцах",
+                "Одоо хийгдэж байгаа үйлдлийг зогсоогоод үндсэн цэс рүү буцах уу?",
+            )
+            if not ok:
+                return
+        self.return_to_home = True
+        self.on_close()
 
     # ------------------------------------------------------------------
     # Build Sidebar
@@ -258,7 +297,7 @@ class VideoDownloaderGUI(ctk.CTk):
                 logo_img = Image.open(logo_path)
                 ico_path = resource_path("logo.ico")
                 if os.path.exists(ico_path):
-                    self.after(200, lambda p=ico_path: self.iconbitmap(p) if os.path.exists(p) else None)
+                    self.after(200, lambda p=ico_path: self.iconbitmap(p) if not self._closing and self.winfo_exists() and os.path.exists(p) else None)
                 ctk_logo = ctk.CTkImage(light_image=logo_img, dark_image=logo_img, size=(62, 38))
                 ctk.CTkLabel(brand, image=ctk_logo, text="").grid(row=0, column=0, rowspan=2, padx=(0, 12), sticky="w")
             else:
@@ -279,6 +318,23 @@ class VideoDownloaderGUI(ctk.CTk):
             brand, text="VIDEO & SRT STUDIO v1.0", anchor="w",
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.CRIMSON,
         ).grid(row=1, column=1, sticky="nw")
+
+        if self.allow_home:
+            self.home_button = ctk.CTkButton(
+                brand,
+                text="← Цэс",
+                width=64,
+                height=30,
+                corner_radius=8,
+                fg_color=self.SURFACE,
+                hover_color="#252B3B",
+                border_width=1,
+                border_color="#2E364A",
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                text_color=self.TEXT_MAIN,
+                command=self.go_home,
+            )
+            self.home_button.grid(row=0, column=2, rowspan=2, padx=(6, 0), sticky="e")
 
         # Scrollable Sidebar Content
         self.sidebar = ctk.CTkScrollableFrame(
@@ -2785,5 +2841,15 @@ class VideoDownloaderGUI(ctk.CTk):
 
 
 if __name__ == "__main__":
-    app = VideoDownloaderGUI()
-    app.mainloop()
+    base_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+    os.chdir(base_dir)
+    if base_dir not in sys.path:
+        sys.path.insert(0, base_dir)
+    try:
+        import mytoon_studio
+    except ImportError:
+        app = VideoDownloaderGUI()
+        app.mainloop()
+    else:
+        arg_mode = "video" if "--video" in sys.argv else ("webtoon" if "--webtoon" in sys.argv else None)
+        mytoon_studio.run_studio(initial_mode=arg_mode)

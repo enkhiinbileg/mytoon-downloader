@@ -2,11 +2,11 @@
 
 
 a = Analysis(
-    ['gui_downloader.py'],
+    ['mytoon_studio.py'],
     pathex=[],
     binaries=[],
-    datas=[('logo.png', '.')],
-    hiddenimports=[],
+    datas=[('logo.png', '.'), ('logo.ico', '.'), ('chrome_extension', 'chrome_extension')],
+    hiddenimports=['gui_downloader', 'video_downloader', 'video_core'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

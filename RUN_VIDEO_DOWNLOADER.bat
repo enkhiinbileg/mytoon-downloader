@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
-start "" pythonw video_downloader.py
+start "" pythonw mytoon_studio.py
 if errorlevel 1 (
-    python video_downloader.py
+    python mytoon_studio.py
     pause
 )

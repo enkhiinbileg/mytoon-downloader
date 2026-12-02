@@ -82,11 +82,14 @@ def find_executable(name):
     return None
 
 class WebtoonDownloaderGUI(ctk.CTk):
-    def __init__(self):
+    def __init__(self, allow_home: bool = False):
         # Thread-safe UI queue: worker threads must never touch Tk directly
         self._ui_queue = queue.Queue()
+        self.allow_home = allow_home
+        self.return_to_home = False
+        self._closing = False
         super().__init__()
-        super().after(30, self._drain_ui_queue)
+        self._drain_after_id = super().after(30, self._drain_ui_queue)
 
         self.title("MYTOON Pro — Studio Edition")
         self.geometry("1220x840")
@@ -173,7 +176,7 @@ class WebtoonDownloaderGUI(ctk.CTk):
                     ico_path = os.path.join(APP_DATA_DIR, "logo.ico")
                     if not os.path.exists(ico_path):
                         logo_img_data.save(ico_path, format="ICO", sizes=[(32, 32), (64, 64)])
-                self.after(200, lambda p=ico_path: self.iconbitmap(p) if os.path.exists(p) else None)
+                self.after(200, lambda p=ico_path: self.iconbitmap(p) if not self._closing and self.winfo_exists() and os.path.exists(p) else None)
                 logo_image = ctk.CTkImage(light_image=logo_img_data, dark_image=logo_img_data, size=(68, 42))
                 self.logo_label = ctk.CTkLabel(self.brand_frame, image=logo_image, text="")
                 self.logo_label.grid(row=0, column=0, rowspan=2, padx=(0, 12), sticky="w")
@@ -203,6 +206,23 @@ class WebtoonDownloaderGUI(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.UCHIHA_RED
         )
         self.brand_subtitle.grid(row=1, column=1, sticky="nw")
+
+        if self.allow_home:
+            self.home_button = ctk.CTkButton(
+                self.brand_frame,
+                text="← Цэс",
+                width=64,
+                height=30,
+                corner_radius=8,
+                fg_color=self.SURFACE_ELEVATED,
+                hover_color="#252B3B",
+                border_width=1,
+                border_color="#2E364A",
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                text_color=self.UCHIHA_TEXT,
+                command=self.go_home,
+            )
+            self.home_button.grid(row=0, column=2, rowspan=2, padx=(6, 0), sticky="e")
 
         # Scrollable Sidebar Content
         self.sidebar_frame = ctk.CTkScrollableFrame(
@@ -695,6 +715,8 @@ class WebtoonDownloaderGUI(ctk.CTk):
         return super().after(ms, func, *args)
 
     def _drain_ui_queue(self):
+        if getattr(self, "_closing", False):
+            return
         try:
             for _ in range(200):
                 func, args = self._ui_queue.get_nowait()
@@ -704,10 +726,12 @@ class WebtoonDownloaderGUI(ctk.CTk):
                     pass
         except queue.Empty:
             pass
-        try:
-            super().after(30, self._drain_ui_queue)
-        except Exception:
-            pass  # window destroyed
+        if not getattr(self, "_closing", False):
+            try:
+                if self.winfo_exists():
+                    self._drain_after_id = super().after(30, self._drain_ui_queue)
+            except Exception:
+                pass  # window destroyed
 
     # ------------------------------------------------------------------
     # Settings / session badges / helpers
@@ -739,11 +763,38 @@ class WebtoonDownloaderGUI(ctk.CTk):
             pass
 
     def on_close(self):
+        self._closing = True
+        aid = getattr(self, "_drain_after_id", None)
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
+            except Exception:
+                pass
+            self._drain_after_id = None
         self.save_settings()
         if self.downloading:
             self.cancel_event.set()
             self.terminate_current_process()
+        try:
+            for aid in self.tk.splitlist(self.tk.call("after", "info")):
+                try:
+                    self.tk.call("after", "cancel", aid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         self.destroy()
+
+    def go_home(self):
+        if self.downloading:
+            ok = messagebox.askyesno(
+                "Үндсэн цэс рүү буцах",
+                "Одоо татаж байгаа үйлдлийг зогсоогоод үндсэн цэс рүү буцах уу?",
+            )
+            if not ok:
+                return
+        self.return_to_home = True
+        self.on_close()
 
     def read_session_cookies(self, path):
         try:
@@ -3168,5 +3219,13 @@ if __name__ == "__main__":
     # When frozen by PyInstaller, use the folder of the .exe (not the temp _MEIPASS dir)
     base_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
     os.chdir(base_dir)
-    app = WebtoonDownloaderGUI()
-    app.mainloop()
+    if base_dir not in sys.path:
+        sys.path.insert(0, base_dir)
+    try:
+        import mytoon_studio
+    except ImportError:
+        app = WebtoonDownloaderGUI()
+        app.mainloop()
+    else:
+        arg_mode = "webtoon" if "--webtoon" in sys.argv else ("video" if "--video" in sys.argv else None)
+        mytoon_studio.run_studio(initial_mode=arg_mode)
