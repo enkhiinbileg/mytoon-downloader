@@ -6,9 +6,25 @@ Opens a clean 2-choice welcome screen on launch and supports instant switching b
 from __future__ import annotations
 
 import ctypes
+import multiprocessing
 import os
 import sys
 from typing import Optional
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--ytdlp":
+        import yt_dlp
+
+        if sys.stdout is None:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="ignore")
+        if sys.stderr is None:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="ignore")
+        try:
+            rc = yt_dlp.main(sys.argv[2:])
+            sys.exit(int(rc) if isinstance(rc, int) else 0)
+        except SystemExit as exc:
+            sys.exit(exc.code)
 
 import customtkinter as ctk
 from PIL import Image

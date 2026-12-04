@@ -9,3 +9,5 @@ __pycache__/
 !logo.ico
 node_modules/
 .venv/
+build/
+dist/

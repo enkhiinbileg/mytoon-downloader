@@ -166,12 +166,32 @@ def detect_whisper_device(device_pref: str = "auto") -> tuple[str, str, str]:
 
 
 def find_executable(name: str) -> Optional[str]:
-    """Locate ffmpeg, ffprobe, or yt-dlp reliably on Windows."""
+    """Locate ffmpeg, ffprobe, or yt-dlp reliably on Windows (bundled portable tools first)."""
+    exe = name if name.lower().endswith(".exe") else f"{name}.exe"
+
+    # 1. Bundled portable tools next to the executable / script or inside _MEIPASS
+    search_roots = []
+    if getattr(sys, "frozen", False):
+        search_roots.append(os.path.dirname(os.path.abspath(sys.executable)))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        search_roots.append(meipass)
+    search_roots.append(os.path.dirname(os.path.abspath(__file__)))
+
+    for root in search_roots:
+        for cand in (
+            os.path.join(root, "tools", exe),
+            os.path.join(root, exe),
+        ):
+            if os.path.isfile(cand):
+                return cand
+
+    # 2. System PATH
     found = shutil.which(name)
     if found:
         return found
 
-    exe = name if name.lower().endswith(".exe") else f"{name}.exe"
+    # 3. Common Windows install locations
     patterns = [
         os.path.expandvars(rf"%APPDATA%\Python\Python*\Scripts\{exe}"),
         os.path.expandvars(rf"%LOCALAPPDATA%\Programs\Python\Python*\Scripts\{exe}"),
@@ -183,6 +203,41 @@ def find_executable(name: str) -> Optional[str]:
         matches = sorted(glob.glob(pattern), reverse=True)
         if matches:
             return matches[0]
+
+    # 4. Fallback to imageio-ffmpeg if available
+    if name.lower() in ("ffmpeg", "ffmpeg.exe"):
+        try:
+            import imageio_ffmpeg
+
+            p = imageio_ffmpeg.get_ffmpeg_exe()
+            if p and os.path.isfile(p):
+                return p
+        except Exception:
+            pass
+    return None
+
+
+def _ytdlp_cmd_prefix() -> Optional[list[str]]:
+    """Return command prefix to invoke yt-dlp (works both standalone-frozen and dev)."""
+    if getattr(sys, "frozen", False):
+        app_dir = os.path.dirname(os.path.abspath(sys.executable))
+        for cand in (os.path.join(app_dir, "tools", "yt-dlp.exe"), os.path.join(app_dir, "yt-dlp.exe")):
+            if os.path.isfile(cand):
+                return [cand]
+        try:
+            import yt_dlp  # noqa: F401
+            return [sys.executable, "--ytdlp"]
+        except Exception:
+            pass
+    ytdlp = find_executable("yt-dlp")
+    if ytdlp:
+        return [ytdlp]
+    try:
+        import yt_dlp  # noqa: F401
+        if not getattr(sys, "frozen", False):
+            return [sys.executable, "-m", "yt_dlp"]
+    except Exception:
+        pass
     return None
 
 
@@ -415,42 +470,76 @@ def _subprocess_kwargs() -> dict:
 
 
 def probe_video_metadata(video_path: str) -> dict:
-    """Use ffprobe to get duration, width, height, and subtitle streams of a local video."""
+    """Use ffprobe (or ffmpeg -i fallback) to get duration, width, height, and subtitle streams."""
+    if not video_path or not os.path.exists(video_path):
+        return {"duration": 0.0, "width": 0, "height": 0, "subtitle_streams": []}
+
     ffprobe = find_executable("ffprobe")
-    if not ffprobe or not os.path.exists(video_path):
-        return {"duration": 0.0, "width": 0, "height": 0, "subtitle_streams": []}
+    if ffprobe:
+        cmd = [
+            ffprobe,
+            "-v", "error",
+            "-show_streams",
+            "-show_format",
+            "-of", "json",
+            video_path,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, **_subprocess_kwargs())
+        if res.returncode == 0:
+            data = json.loads(res.stdout or "{}")
+            duration = float(data.get("format", {}).get("duration") or 0.0)
+            width = 0
+            height = 0
+            sub_streams = []
+            for st in data.get("streams", []):
+                ctype = st.get("codec_type")
+                if ctype == "video" and not width:
+                    width = int(st.get("width") or 0)
+                    height = int(st.get("height") or 0)
+                    if not duration and st.get("duration"):
+                        duration = float(st["duration"])
+                elif ctype == "subtitle":
+                    sub_streams.append({
+                        "index": st.get("index"),
+                        "codec": st.get("codec_name", ""),
+                        "language": (st.get("tags") or {}).get("language", "und"),
+                        "title": (st.get("tags") or {}).get("title", ""),
+                    })
+            return {
+                "duration": duration,
+                "width": width,
+                "height": height,
+                "subtitle_streams": sub_streams,
+            }
 
-    cmd = [
-        ffprobe,
-        "-v", "error",
-        "-show_streams",
-        "-show_format",
-        "-of", "json",
-        video_path,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, **_subprocess_kwargs())
-    if res.returncode != 0:
+    # Fallback: parse `ffmpeg -hide_banner -i <video_path>` stderr when ffprobe is not bundled
+    ffmpeg = find_executable("ffmpeg")
+    if not ffmpeg:
         return {"duration": 0.0, "width": 0, "height": 0, "subtitle_streams": []}
-
-    data = json.loads(res.stdout or "{}")
-    duration = float(data.get("format", {}).get("duration") or 0.0)
-    width = 0
-    height = 0
+    res = subprocess.run(
+        [ffmpeg, "-hide_banner", "-i", video_path],
+        capture_output=True, text=True, encoding="utf-8", errors="ignore",
+        **_subprocess_kwargs(),
+    )
+    out = res.stderr or ""
+    duration = 0.0
+    m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", out)
+    if m_dur:
+        duration = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
+    width, height = 0, 0
+    m_vid = re.search(r"Stream\s+#\d+:\d+.*?Video:.*?,\s*(\d{2,5})x(\d{2,5})\b", out)
+    if m_vid:
+        width, height = int(m_vid.group(1)), int(m_vid.group(2))
     sub_streams = []
-    for st in data.get("streams", []):
-        ctype = st.get("codec_type")
-        if ctype == "video" and not width:
-            width = int(st.get("width") or 0)
-            height = int(st.get("height") or 0)
-            if not duration and st.get("duration"):
-                duration = float(st["duration"])
-        elif ctype == "subtitle":
-            sub_streams.append({
-                "index": st.get("index"),
-                "codec": st.get("codec_name", ""),
-                "language": (st.get("tags") or {}).get("language", "und"),
-                "title": (st.get("tags") or {}).get("title", ""),
-            })
+    for m_sub in re.finditer(
+        r"Stream\s+#\d+:(\d+)(?:\(([^)]+)\))?.*?Subtitle:\s*([A-Za-z0-9_]+)", out
+    ):
+        sub_streams.append({
+            "index": int(m_sub.group(1)),
+            "codec": m_sub.group(3) or "",
+            "language": (m_sub.group(2) or "und").strip(),
+            "title": "",
+        })
     return {
         "duration": duration,
         "width": width,
@@ -2130,6 +2219,43 @@ def _guess_sub_label(url: str) -> str:
     return sanitize_filename(stem[:24], fallback="Subtitle") if stem else "Subtitle"
 
 
+def _is_skippable_frame(fr) -> bool:
+    """Return True for detached, blank, ad, or CAPTCHA iframes that should never be evaluated."""
+    try:
+        if fr.is_detached():
+            return True
+        u = (fr.url or "").strip().lower()
+    except Exception:
+        return True
+    if not u or u.startswith(("about:", "javascript:", "chrome-extension:", "chrome:", "data:", "blob:")):
+        return True
+    if _is_likely_ad_url(u):
+        return True
+    if any(k in u for k in ("challenges.cloudflare", "turnstile", "recaptcha", "hcaptcha")):
+        return True
+    return False
+
+
+_JUNK_XHR_TOKENS = (
+    "/cdn-cgi/", "/wp-json/", "/wp-admin/", "/analytics", "/collect", "/beacon",
+    "/heartbeat", "/telemetry", "/metrics", "/pixel", "/viewcount", "/pageview",
+    "/track?", "/track/", "/tracker", "/tracking", "/ping?", "/ping/", "/events?",
+    "socket.io", "sockjs", "eventsource", "histats", "statcounter", "mc.yandex",
+    "sentry.io", "disqus.com", "google-analytics", "googletagmanager",
+    "doubleclick", "googlesyndication", "facebook.com/tr", "popads", "exoclick",
+    "juicyads", "tsyndicate", "trafficjunky", "adserver", "recaptcha", "turnstile",
+)
+
+
+def _is_junk_xhr_url(u: str) -> bool:
+    ul = (u or "").lower()
+    if not ul:
+        return True
+    if _is_likely_ad_url(ul):
+        return True
+    return any(tok in ul for tok in _JUNK_XHR_TOKENS)
+
+
 class _BrowserMediaCollector:
     """Shared network + DOM sniffer for subtitle (.vtt/.srt/.ass) and video (.m3u8/.mp4) streams."""
 
@@ -2160,6 +2286,11 @@ class _BrowserMediaCollector:
         self.captured_mp4: list[dict] = []
         self.seen_mp4_urls: set[str] = set()
         self.seen_probed_media_urls: set[str] = set()
+
+        # Non-blocking queues filled by Playwright callbacks and drained on the main sniff loop
+        self._pending_finished: list[dict] = []
+        self._pending_probe_urls: list[tuple[str, str, str]] = []
+        self._queued_finished_urls: set[str] = set()
 
         self.last_page_title = ""
         self.last_page_url = initial_url
@@ -2213,12 +2344,20 @@ class _BrowserMediaCollector:
         if child_urls:
             try:
                 req_h = _build_request_headers(child_urls[0], extra_headers=headers, profile_dir=self.profile_dir)
-                r = httpx.get(child_urls[0], headers=req_h, timeout=8.0, follow_redirects=True)
+                r = httpx.get(child_urls[0], headers=req_h, timeout=5.0, follow_redirects=True)
                 if r.status_code == 200 and "#EXTM3U" in r.text:
                     return sum(float(m) for m in re.findall(r"#EXTINF:([0-9.]+)", r.text))
             except Exception:
                 pass
         return 0.0
+
+    def _has_any_subtitles(self) -> bool:
+        if self.captured_subs:
+            return True
+        for h in self.captured_hls:
+            if "#EXT-X-MEDIA:TYPE=SUBTITLES" in (h.get("text") or "").upper():
+                return True
+        return False
 
     def _has_matching_episode_video(self) -> bool:
         expected = self._subtitle_expected_duration()
@@ -2316,9 +2455,13 @@ class _BrowserMediaCollector:
         return True
 
     def on_response(self, resp) -> None:
+        """Non-blocking header-only response hook (NEVER calls resp.text() or httpx inside callback!)."""
         try:
             u = resp.url
             if not u.startswith(("http://", "https://")) or _is_likely_ad_url(u):
+                return
+            status = resp.status
+            if status not in (200, 206):
                 return
             frame_url = ""
             try:
@@ -2327,128 +2470,20 @@ class _BrowserMediaCollector:
                 frame_url = ""
             if frame_url and _is_likely_ad_url(frame_url):
                 return
-            status = resp.status
-            if status not in (200, 206):
-                return
             ct = (resp.headers.get("content-type") or "").lower()
             path_low = (urlparse(u).path or "").lower()
             u_low = u.lower()
-            clen = int(resp.headers.get("content-length") or 0)
+            try:
+                clen = int(resp.headers.get("content-length") or 0)
+            except Exception:
+                clen = 0
             req_type = ""
             try:
                 req_type = (resp.request.resource_type or "").lower()
             except Exception:
                 pass
 
-            # 1. Subtitle detection (.vtt, .srt, .ass, .ssa, or text/vtt / subrip / obfuscated sub URLs)
-            maybe_sub = (
-                any(path_low.endswith(ext) for ext in (".vtt", ".srt", ".ass", ".ssa"))
-                or any(k in ct for k in ("text/vtt", "subrip", "x-ssa", "x-ass", "ttml"))
-                or (
-                    any(k in u_low for k in (".vtt", ".srt", ".ass", "subtitle", "captions", "/sub/", "/subs/", "track"))
-                    and not any(x in ct for x in ("image/", "video/", "audio/", "javascript", "css", "font", "html"))
-                    and clen < 3_000_000
-                )
-            )
-            if maybe_sub and status == 200 and u not in self.seen_sub_urls:
-                if not self._is_sub_allowed(url=u, allow_und=True):
-                    with self.lock:
-                        self.seen_sub_urls.add(u)
-                        self.skipped_sub_count += 1
-                    return
-                body = resp.text()
-                if "#xywh=" in body[:2000] or ".jpg" in body[:1200] or ".webp" in body[:1200]:
-                    return
-                if "#EXTM3U" in body and ".vtt" in body.lower():
-                    with self.lock:
-                        self.seen_sub_urls.add(u)
-                        item = {
-                            "url": u,
-                            "label": _guess_sub_label(u),
-                            "format": "hls-vtt",
-                            "cues_count": body.lower().count(".vtt"),
-                            "srt_text": "",
-                            "is_hls_vtt": True,
-                            "headers": self.extract_req_headers(resp),
-                        }
-                        self.captured_subs.append(item)
-                    self.log(f"✅ Бэлэн HLS хадмал барилаа: {item['label']} ({os.path.basename(urlparse(u).path)})")
-                    self.on_found({"kind": "subtitle", "item": item})
-                    return
-
-                cues, fmt = parse_any_subtitle_text(body)
-                if len(cues) >= 1:
-                    srt_text = format_cues_to_srt(cues)
-                    if not self._is_sub_allowed(url=u, srt_text=srt_text, allow_und=False):
-                        with self.lock:
-                            self.seen_sub_urls.add(u)
-                            self.skipped_sub_count += 1
-                        return
-                    h_val = hash(srt_text[:2000])
-                    with self.lock:
-                        if h_val in self.seen_sub_hashes:
-                            self.seen_sub_urls.add(u)
-                            return
-                        self.seen_sub_urls.add(u)
-                        self.seen_sub_hashes.add(h_val)
-                        det_lc = detect_subtitle_language(url=u, srt_text=srt_text)
-                        lbl = _guess_sub_label(u)
-                        if lbl == "Subtitle" and det_lc in _LANG_DISPLAY_NAMES:
-                            lbl = _LANG_DISPLAY_NAMES[det_lc]
-                        item = {
-                            "url": u,
-                            "label": lbl,
-                            "lang": det_lc if det_lc != "und" else "",
-                            "format": fmt,
-                            "cues_count": len(cues),
-                            "srt_text": srt_text,
-                            "is_hls_vtt": False,
-                            "headers": self.extract_req_headers(resp),
-                        }
-                        self.captured_subs.append(item)
-                    self.log(f"✅ Бэлэн хадмал барилаа ({fmt.upper()}): {item['label']} — {len(cues)} мөр!")
-                    self.on_found({"kind": "subtitle", "item": item})
-                    return
-
-            # 2. HLS (.m3u8 or obfuscated #EXTM3U manifest on xhr/fetch) video playlist detection
-            is_asset_ext = path_low.endswith((
-                ".ts", ".m4s", ".mp4", ".webm", ".mkv", ".svg", ".css", ".js",
-                ".woff", ".woff2", ".ico", ".html", ".htm", ".vtt", ".srt", ".ass", ".ssa",
-                ".mp3", ".aac", ".m4a",
-            ))
-            maybe_hls = (
-                ".m3u8" in u_low
-                or "mpegurl" in ct
-                or "/hls/" in u_low
-                or (
-                    not is_asset_ext
-                    and req_type in ("xhr", "fetch", "other")
-                    and (clen == 0 or clen < 512_000)
-                    and not any(x in ct for x in ("image/", "video/", "audio/", "javascript", "css", "font", "html", "json"))
-                )
-            )
-            if maybe_hls and status == 200 and u not in self.seen_hls_urls and clen < 5_000_000:
-                body = resp.text()
-                if body.lstrip().startswith("#EXTM3U"):
-                    if self._register_hls(u, body, self.extract_req_headers(resp), frame_url=frame_url):
-                        return
-
-            # 2b. Small XHR/fetch JSON player API responses containing m3u8 / mp4 URLs
-            if (
-                status == 200
-                and req_type in ("xhr", "fetch")
-                and ("json" in ct or path_low.endswith(".json"))
-                and (clen == 0 or clen < 250_000)
-                and not self._has_matching_episode_video()
-            ):
-                body = resp.text()
-                if any(tok in body for tok in (".m3u8", ".mp4", ".webm", "\\/hls\\/", "/hls/")):
-                    unescaped = body.replace("\\/", "/")
-                    ref_hdr = self.extract_req_headers(resp).get("referer") or self.extract_req_headers(resp).get("Referer") or frame_url or u
-                    for m_u in re.findall(r'https?://[^\s"\'<>\\]+?(?:\.m3u8|\.mp4|\.webm|/hls/[^\s"\'<>\\]+)(?:\?[^\s"\'<>\\]*)?', unescaped, flags=re.I):
-                        self._probe_and_add_video_url(m_u, ref_hdr, frame_url=frame_url)
-
-            # 3. Direct MP4/MKV/WEBM video stream detection (including obfuscated <video> 'media' requests)
+            # Direct MP4/MKV/WEBM video stream detection (header-only, zero body read!)
             is_audio = ct.startswith("audio/") or path_low.endswith((".mp3", ".aac", ".m4a", ".ogg", ".wav"))
             is_video_ct = (
                 ct.startswith("video/")
@@ -2468,10 +2503,231 @@ class _BrowserMediaCollector:
         except Exception:
             pass
 
-    def _probe_and_add_video_url(self, url: str, referer: str, frame=None, frame_url: str = "") -> bool:
+    def on_request_finished(self, req) -> None:
+        """Non-blocking finished-request hook: queues small completed subtitle/HLS/JSON responses safely."""
+        try:
+            if req.failure is not None:
+                return
+            resp = req.response()
+            if resp is None or resp.status != 200:
+                return
+            u = resp.url
+            if not u.startswith(("http://", "https://")) or _is_junk_xhr_url(u):
+                return
+            frame_url = ""
+            try:
+                frame_url = (resp.frame.url or "").strip()
+            except Exception:
+                frame_url = ""
+            if frame_url and _is_likely_ad_url(frame_url):
+                return
+            ct = (resp.headers.get("content-type") or "").lower()
+            if "event-stream" in ct or "multipart/" in ct:
+                return
+            path_low = (urlparse(u).path or "").lower()
+            u_low = u.lower()
+            try:
+                clen = int(resp.headers.get("content-length") or 0)
+            except Exception:
+                clen = 0
+            if clen > 2_500_000:
+                return
+            req_type = (req.resource_type or "").lower()
+
+            # 1. Subtitle response candidate
+            maybe_sub = (
+                any(path_low.endswith(ext) for ext in (".vtt", ".srt", ".ass", ".ssa"))
+                or any(k in ct for k in ("text/vtt", "subrip", "x-ssa", "x-ass", "ttml"))
+                or (
+                    any(k in u_low for k in (".vtt", ".srt", ".ass", "subtitle", "captions", "/sub/", "/subs/", "/tracks/"))
+                    and not any(x in ct for x in ("image/", "video/", "audio/", "javascript", "css", "font", "html"))
+                    and clen < 2_500_000
+                )
+            )
+            if maybe_sub and u not in self.seen_sub_urls:
+                if not self._is_sub_allowed(url=u, allow_und=True):
+                    with self.lock:
+                        self.seen_sub_urls.add(u)
+                        self.skipped_sub_count += 1
+                    return
+                kind = "sub"
+            else:
+                # 2. HLS (.m3u8 or obfuscated #EXTM3U manifest on xhr/fetch, e.g. .txt)
+                is_asset_ext = path_low.endswith((
+                    ".ts", ".m4s", ".mp4", ".webm", ".mkv", ".svg", ".css", ".js",
+                    ".woff", ".woff2", ".ico", ".html", ".htm", ".vtt", ".srt", ".ass", ".ssa",
+                    ".mp3", ".aac", ".m4a", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+                ))
+                maybe_hls = (
+                    ".m3u8" in u_low
+                    or "mpegurl" in ct
+                    or "/hls/" in u_low
+                    or (
+                        not is_asset_ext
+                        and req_type in ("xhr", "fetch")
+                        and (clen == 0 or clen < 512_000)
+                        and not any(x in ct for x in ("image/", "video/", "audio/", "javascript", "css", "font", "html", "json"))
+                        and (
+                            clen > 0
+                            or path_low.endswith(".txt")
+                            or any(k in u_low for k in ("master", "playlist", "manifest", "index", "stream", "video", "media"))
+                        )
+                    )
+                )
+                if maybe_hls and u not in self.seen_hls_urls:
+                    kind = "hls"
+                elif (
+                    req_type in ("xhr", "fetch")
+                    and ("json" in ct or path_low.endswith(".json"))
+                    and (clen == 0 or clen < 250_000)
+                    and not self._has_matching_episode_video()
+                ):
+                    kind = "json"
+                else:
+                    return
+
+            with self.lock:
+                if u in self._queued_finished_urls or len(self._pending_finished) >= 60:
+                    return
+                self._queued_finished_urls.add(u)
+                self._pending_finished.append({
+                    "kind": kind,
+                    "resp": resp,
+                    "url": u,
+                    "frame_url": frame_url,
+                    "headers": self.extract_req_headers(resp),
+                })
+        except Exception:
+            pass
+
+    def drain_pending(
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> None:
+        """Process queued completed responses safely outside Playwright's event dispatcher."""
+        with self.lock:
+            items = list(self._pending_finished)
+            self._pending_finished.clear()
+
+        for it in items:
+            check_cancel(cancel_event)
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            u = it["url"]
+            kind = it["kind"]
+            resp = it["resp"]
+            frame_url = it["frame_url"]
+            headers = it["headers"]
+
+            if kind == "json" and self._has_matching_episode_video():
+                continue
+            try:
+                body = resp.text()
+            except Exception:
+                continue
+            if not body:
+                continue
+
+            if kind == "sub":
+                if "#xywh=" in body[:2000] or ".jpg" in body[:1200] or ".webp" in body[:1200]:
+                    continue
+                if "#EXTM3U" in body and ".vtt" in body.lower():
+                    with self.lock:
+                        if u in self.seen_sub_urls:
+                            continue
+                        self.seen_sub_urls.add(u)
+                        item = {
+                            "url": u,
+                            "label": _guess_sub_label(u),
+                            "format": "hls-vtt",
+                            "cues_count": body.lower().count(".vtt"),
+                            "srt_text": "",
+                            "is_hls_vtt": True,
+                            "headers": headers,
+                        }
+                        self.captured_subs.append(item)
+                    self.log(f"✅ Бэлэн HLS хадмал барилаа: {item['label']} ({os.path.basename(urlparse(u).path)})")
+                    self.on_found({"kind": "subtitle", "item": item})
+                    continue
+
+                cues, fmt = parse_any_subtitle_text(body)
+                if len(cues) >= 1:
+                    srt_text = format_cues_to_srt(cues)
+                    if not self._is_sub_allowed(url=u, srt_text=srt_text, allow_und=False):
+                        with self.lock:
+                            self.seen_sub_urls.add(u)
+                            self.skipped_sub_count += 1
+                        continue
+                    h_val = hash(srt_text[:2000])
+                    with self.lock:
+                        if h_val in self.seen_sub_hashes or u in self.seen_sub_urls:
+                            self.seen_sub_urls.add(u)
+                            continue
+                        self.seen_sub_urls.add(u)
+                        self.seen_sub_hashes.add(h_val)
+                        det_lc = detect_subtitle_language(url=u, srt_text=srt_text)
+                        lbl = _guess_sub_label(u)
+                        if lbl == "Subtitle" and det_lc in _LANG_DISPLAY_NAMES:
+                            lbl = _LANG_DISPLAY_NAMES[det_lc]
+                        item = {
+                            "url": u,
+                            "label": lbl,
+                            "lang": det_lc if det_lc != "und" else "",
+                            "format": fmt,
+                            "cues_count": len(cues),
+                            "srt_text": srt_text,
+                            "is_hls_vtt": False,
+                            "headers": headers,
+                        }
+                        self.captured_subs.append(item)
+                    self.log(f"✅ Бэлэн хадмал барилаа ({fmt.upper()}): {item['label']} — {len(cues)} мөр!")
+                    self.on_found({"kind": "subtitle", "item": item})
+            elif kind == "hls":
+                if body.lstrip().startswith("#EXTM3U"):
+                    self._register_hls(u, body, headers, frame_url=frame_url)
+            elif kind == "json":
+                if any(tok in body for tok in (".m3u8", ".mp4", ".webm", "\\/hls\\/", "/hls/")):
+                    unescaped = body.replace("\\/", "/")
+                    ref_hdr = headers.get("referer") or headers.get("Referer") or frame_url or u
+                    for m_u in re.findall(
+                        r'https?://[^\s"\'<>\\]+?(?:\.m3u8|\.mp4|\.webm|/hls/[^\s"\'<>\\]+)(?:\?[^\s"\'<>\\]*)?',
+                        unescaped,
+                        flags=re.I,
+                    ):
+                        with self.lock:
+                            if len(self._pending_probe_urls) < 16:
+                                self._pending_probe_urls.append((m_u, ref_hdr, frame_url))
+
+        with self.lock:
+            probe_items = list(self._pending_probe_urls)
+            self._pending_probe_urls.clear()
+
+        for m_u, ref_hdr, fr_u in probe_items:
+            check_cancel(cancel_event)
+            if self._has_matching_episode_video():
+                break
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            self._probe_and_add_video_url(
+                m_u, ref_hdr, frame_url=fr_u, cancel_event=cancel_event, deadline=deadline
+            )
+
+    def _probe_and_add_video_url(
+        self,
+        url: str,
+        referer: str,
+        frame=None,
+        frame_url: str = "",
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> bool:
         """Probe a candidate HLS/MP4 URL discovered in DOM, player API, performance entries, or inline scripts."""
+        check_cancel(cancel_event)
+        if deadline is not None and time.monotonic() > deadline:
+            return False
         u = (url or "").strip()
-        if not u or not u.startswith(("http://", "https://")) or _is_likely_ad_url(u):
+        if not u or not u.startswith(("http://", "https://")) or _is_junk_xhr_url(u):
             return False
         u_low = u.lower()
         path_low = (urlparse(u).path or "").lower()
@@ -2499,14 +2755,19 @@ class _BrowserMediaCollector:
         try:
             probe_h = dict(req_h)
             probe_h["Range"] = "bytes=0-65535"
-            with httpx.Client(headers=probe_h, timeout=10.0, follow_redirects=True) as client:
+            with httpx.Client(
+                headers=probe_h, timeout=httpx.Timeout(4.5, connect=3.0), follow_redirects=True
+            ) as client:
                 with client.stream("GET", u) as r:
                     if r.status_code not in (200, 206):
                         raise RuntimeError(f"HTTP {r.status_code}")
                     ct = (r.headers.get("content-type") or "").lower()
                     cr = r.headers.get("content-range", "")
                     m_tot = re.search(r"/(\d+)$", cr)
-                    clen = int(r.headers.get("content-length") or 0)
+                    try:
+                        clen = int(r.headers.get("content-length") or 0)
+                    except Exception:
+                        clen = 0
                     total_sz = int(m_tot.group(1)) if m_tot else clen
                     final_u = str(r.url)
                     final_path = (urlparse(final_u).path or "").lower()
@@ -2522,12 +2783,13 @@ class _BrowserMediaCollector:
                             return self._register_mp4(final_u, total_sz, ext, req_h, source_tag="DOM/Player", frame_url=eff_frame_url)
                         return False
 
-                    if any(k in ct for k in ("image/", "audio/", "font", "css", "javascript", "html")):
+                    if any(k in ct for k in ("image/", "audio/", "font", "css", "javascript", "html", "event-stream")):
                         return False
 
                     chunks = []
                     got_bytes = 0
                     for ch in r.iter_bytes(chunk_size=16384):
+                        check_cancel(cancel_event)
                         chunks.append(ch)
                         got_bytes += len(ch)
                         if got_bytes >= 131072:
@@ -2538,26 +2800,47 @@ class _BrowserMediaCollector:
                 full_body = head_txt
                 if r.status_code == 206 or got_bytes >= 131072:
                     try:
-                        r_full = httpx.get(final_u, headers=req_h, timeout=12.0, follow_redirects=True)
+                        r_full = httpx.get(
+                            final_u, headers=req_h, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True
+                        )
                         if r_full.status_code == 200 and "#EXTM3U" in r_full.text:
                             full_body = r_full.text
                     except Exception:
                         pass
                 return self._register_hls(final_u, full_body, req_h, source_tag="DOM/Player", frame_url=eff_frame_url)
+        except TaskCancelled:
+            raise
         except Exception:
-            # Fallback: fetch manifest using Chrome's own network stack inside the player frame
-            if frame is not None and not path_low.endswith((".mp4", ".webm", ".mkv")):
+            # Fallback: fetch manifest using Chrome's own network stack with a strict 4s JS AbortController timeout
+            if (
+                frame is not None
+                and not _is_skippable_frame(frame)
+                and not path_low.endswith((".mp4", ".webm", ".mkv"))
+                and (deadline is None or time.monotonic() <= deadline)
+            ):
                 try:
                     txt = frame.evaluate(
                         """async (u) => {
+                            const ctrl = new AbortController();
+                            const timer = setTimeout(() => ctrl.abort(), 3800);
                             try {
-                                const r = await fetch(u, {credentials: 'include'});
-                                if (!r.ok) return '';
-                                const ct = (r.headers.get('content-type') || '').toLowerCase();
-                                if (ct.startsWith('video/') || ct.startsWith('image/') || ct.startsWith('audio/')) return '';
-                                const t = await r.text();
-                                return t.slice(0, 260000);
-                            } catch (e) { return ''; }
+                                const work = (async () => {
+                                    const r = await fetch(u, {credentials: 'include', signal: ctrl.signal});
+                                    if (!r.ok) return '';
+                                    const ct = (r.headers.get('content-type') || '').toLowerCase();
+                                    if (ct.startsWith('video/') || ct.startsWith('image/') || ct.startsWith('audio/') || ct.includes('event-stream')) return '';
+                                    const cl = parseInt(r.headers.get('content-length') || '0', 10);
+                                    if (cl > 1000000) return '';
+                                    const t = await r.text();
+                                    return t.slice(0, 260000);
+                                })();
+                                const guard = new Promise(res => setTimeout(() => res(''), 4200));
+                                return await Promise.race([work, guard]);
+                            } catch (e) {
+                                return '';
+                            } finally {
+                                clearTimeout(timer);
+                            }
                         }""",
                         u,
                     )
@@ -2567,9 +2850,19 @@ class _BrowserMediaCollector:
                     pass
         return False
 
-    def scan_dom_media(self, pages: list) -> None:
+    def scan_dom_media(
+        self,
+        pages: list,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> None:
         """Inspect <video>, <source>, JWPlayer/Video.js/Hls.js APIs, performance resources, and player scripts for video URLs."""
+        if self._has_matching_episode_video():
+            return
         for pg in pages:
+            check_cancel(cancel_event)
+            if deadline is not None and time.monotonic() > deadline:
+                return
             try:
                 if pg.is_closed():
                     continue
@@ -2579,7 +2872,12 @@ class _BrowserMediaCollector:
                     key=lambda f: (0 if (f.url or "") in self.sub_frame_urls else 1),
                 )
                 for fr in frames_sorted:
-                    if _is_likely_ad_url(fr.url or ""):
+                    check_cancel(cancel_event)
+                    if self._has_matching_episode_video():
+                        return
+                    if deadline is not None and time.monotonic() > deadline:
+                        return
+                    if _is_skippable_frame(fr):
                         continue
                     try:
                         candidates = fr.evaluate(
@@ -2648,9 +2946,11 @@ class _BrowserMediaCollector:
                                 // 4. Performance Resource Timing entries (catches already-fetched m3u8/mp4/obfuscated manifests in existing Chrome tab!)
                                 try {
                                     if (window.performance && typeof performance.getEntriesByType === 'function') {
+                                        const junkRe = /(?:\/cdn-cgi\/|\/wp-json\/|\/wp-admin\/|analytics|collect|beacon|heartbeat|telemetry|pixel|track(?:er|ing)?\b|histats|statcounter|disqus|sentry|doubleclick|googlesyndication|googletagmanager|popads|exoclick|juicyads|tsyndicate|trafficjunky|adserver|recaptcha|turnstile|socket\.io)/i;
                                         performance.getEntriesByType('resource').forEach(e => {
                                             const n = (e && e.name) ? String(e.name) : '';
                                             const nl = n.toLowerCase();
+                                            if (!nl || junkRe.test(nl)) return;
                                             const itype = (e && e.initiatorType) ? String(e.initiatorType).toLowerCase() : '';
                                             const skipExt = /\.(?:ts|m4s|vtt|srt|ass|js|css|svg|woff2?|ico|png|jpe?g|webp|gif)(?:\?|$)/i.test(nl);
                                             if (
@@ -2690,32 +2990,59 @@ class _BrowserMediaCollector:
                                 return 0
                             if ".mp4" in ul or ".webm" in ul or ".mkv" in ul:
                                 return 1
-                            if any(k in ul for k in ("master", "playlist", "manifest", "stream")):
+                            if any(k in ul for k in ("master", "playlist", "manifest", "stream", ".txt")):
                                 return 2
                             return 3
                         sorted_cands = sorted((candidates or []), key=_cand_prio)
                         probed = 0
                         for raw_u in sorted_cands:
-                            if probed >= 16:
+                            check_cancel(cancel_event)
+                            if self._has_matching_episode_video():
+                                return
+                            if deadline is not None and time.monotonic() > deadline:
+                                return
+                            if probed >= 8:
                                 break
                             vu = urljoin(fr_ref, raw_u)
+                            if _is_junk_xhr_url(vu):
+                                continue
                             if vu in self.seen_probed_media_urls or vu in self.seen_hls_urls or vu in self.seen_mp4_urls:
                                 continue
                             probed += 1
-                            self._probe_and_add_video_url(vu, fr_ref, frame=fr, frame_url=fr.url or "")
+                            self._probe_and_add_video_url(
+                                vu, fr_ref, frame=fr, frame_url=fr.url or "",
+                                cancel_event=cancel_event, deadline=deadline,
+                            )
+                    except TaskCancelled:
+                        raise
                     except Exception:
                         pass
+            except TaskCancelled:
+                raise
             except Exception:
                 pass
 
-    def scan_dom_tracks(self, pages: list) -> None:
+    def scan_dom_tracks(
+        self,
+        pages: list,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> None:
         """Inspect <track[src]>, video.textTracks, and jwplayer captions across frames (pre-filtered by allowed_sub_langs)."""
         skipped_now = 0
         for pg in pages:
+            check_cancel(cancel_event)
+            if deadline is not None and time.monotonic() > deadline:
+                break
             try:
                 if pg.is_closed():
                     continue
                 for fr in pg.frames:
+                    check_cancel(cancel_event)
+                    if deadline is not None and time.monotonic() > deadline:
+                        break
+                    if _is_skippable_frame(fr):
+                        continue
                     try:
                         tracks = fr.evaluate(
                             """() => {
@@ -2751,6 +3078,9 @@ class _BrowserMediaCollector:
                             with self.lock:
                                 self.sub_frame_urls.add(fr.url)
                         for tr in (tracks or []):
+                            check_cancel(cancel_event)
+                            if deadline is not None and time.monotonic() > deadline:
+                                break
                             tu = urljoin(fr.url or self.last_page_url, (tr.get("src") or "").strip())
                             if not tu or tu in self.seen_sub_urls or not tu.startswith("http"):
                                 continue
@@ -2767,7 +3097,9 @@ class _BrowserMediaCollector:
                                 req_h = _build_request_headers(
                                     tu, referer=fr.url or self.last_page_url, profile_dir=self.profile_dir
                                 )
-                                r_sub = httpx.get(tu, headers=req_h, timeout=12.0, follow_redirects=True)
+                                r_sub = httpx.get(
+                                    tu, headers=req_h, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True
+                                )
                                 if r_sub.status_code == 200:
                                     cues, fmt = parse_any_subtitle_text(r_sub.text)
                                     if len(cues) >= 1:
@@ -2796,10 +3128,16 @@ class _BrowserMediaCollector:
                                                     "headers": req_h,
                                                 })
                                                 self.log(f"✅ DOM <track> хадмал олдлоо: {tr_label or _guess_sub_label(tu)} ({len(cues)} мөр)")
+                            except TaskCancelled:
+                                raise
                             except Exception:
                                 pass
+                    except TaskCancelled:
+                        raise
                     except Exception:
                         pass
+            except TaskCancelled:
+                raise
             except Exception:
                 pass
         if skipped_now > 0 and self.allowed_sub_langs and not self._logged_skip_notice:
@@ -2989,10 +3327,7 @@ def _trigger_page_playback(
         frames = [fr for fr in frames if (fr.url or "") in pref] or frames
 
     for fr in frames:
-        fr_u = (fr.url or "").lower()
-        if _is_likely_ad_url(fr_u) or any(
-            k in fr_u for k in ("challenges.cloudflare", "turnstile", "recaptcha", "hcaptcha")
-        ):
+        if _is_skippable_frame(fr):
             continue
         try:
             fr.evaluate(
@@ -3102,18 +3437,44 @@ def auto_sniff_with_chrome(
             except Exception:
                 pass
 
+    def _cdp_list_target_ids(base_cdp_url: Optional[str]) -> set[str]:
+        if not base_cdp_url:
+            return set()
+        try:
+            r = httpx.get(f"{base_cdp_url}/json/list", timeout=1.0)
+            if r.status_code == 200:
+                return {str(it.get("id") or "") for it in r.json() if it.get("type") == "page" and it.get("id")}
+        except Exception:
+            pass
+        return set()
+
+    def _cdp_force_close_targets(base_cdp_url: Optional[str], tids: set[str]) -> None:
+        if not base_cdp_url or not tids:
+            return
+        for tid in list(tids):
+            try:
+                httpx.get(f"{base_cdp_url}/json/close/{tid}", timeout=1.2)
+            except Exception:
+                pass
+
+    soft_deadline = time.monotonic() + max(24.0, float(wait_seconds) + 14.0)
+    hard_deadline = time.monotonic() + max(45.0, float(wait_seconds) + 34.0)
+    watchdog_timed_out = False
+
     with _CHROME_PROFILE_LOCK:
         with sync_playwright() as p:
             cdp_url = get_active_chrome_cdp_url(prof)
             browser = None
             ctx = None
+            ex_pg = None
             temp_page = None
-            watched_pages: list = []
+            temp_target_ids: set[str] = set()
             is_cdp = False
+            sniff_done = threading.Event()
 
             if cdp_url:
                 try:
-                    browser = p.chromium.connect_over_cdp(cdp_url)
+                    browser = p.chromium.connect_over_cdp(cdp_url, timeout=10000)
                     if browser.contexts:
                         ctx = browser.contexts[0]
                         is_cdp = True
@@ -3130,21 +3491,50 @@ def auto_sniff_with_chrome(
                     pass
                 log("🌐 Хадгалсан Chrome profile ашиглан шалгаж байна...")
 
-            def _ctx_resp_handler(resp):
+            def _dismiss_dialog(d):
                 try:
-                    if not watched_pages:
-                        return
-                    fr_pg = resp.frame.page
-                    if fr_pg not in watched_pages:
-                        return
+                    d.dismiss()
                 except Exception:
-                    # Never leak media from unrelated open Chrome tabs (e.g. popup/ad tabs)
+                    pass
+
+            def _attach_page_listeners(pg):
+                try:
+                    pg.on("response", collector.on_response)
+                    pg.on("requestfinished", collector.on_request_finished)
+                    pg.on("dialog", _dismiss_dialog)
+                except Exception:
+                    pass
+
+            def _detach_page_listeners(pg):
+                if pg is None:
                     return
-                collector.on_response(resp)
+                for ev, fn in (
+                    ("response", collector.on_response),
+                    ("requestfinished", collector.on_request_finished),
+                    ("dialog", _dismiss_dialog),
+                ):
+                    try:
+                        pg.remove_listener(ev, fn)
+                    except Exception:
+                        pass
+
+            def _watchdog():
+                nonlocal watchdog_timed_out
+                while not sniff_done.wait(0.5):
+                    cancelled_now = cancel_event is not None and cancel_event.is_set()
+                    expired_now = time.monotonic() > hard_deadline
+                    if cancelled_now or expired_now:
+                        if expired_now and not cancelled_now:
+                            watchdog_timed_out = True
+                            log("⚠️ Chrome таб хэт удаан хүлээгдсэн тул гацалтаас гаргаж байна...")
+                        if is_cdp and temp_target_ids:
+                            _cdp_force_close_targets(cdp_url, temp_target_ids)
+                        break
+
+            wd_thread = threading.Thread(target=_watchdog, daemon=True)
+            wd_thread.start()
 
             try:
-                ctx.on("response", _ctx_resp_handler)
-
                 # 1. If open Chrome ALREADY has this exact episode open, inspect it first!
                 existing_matches = []
                 if is_cdp:
@@ -3156,7 +3546,7 @@ def auto_sniff_with_chrome(
 
                 if existing_matches:
                     ex_pg = existing_matches[-1]
-                    watched_pages.append(ex_pg)
+                    _attach_page_listeners(ex_pg)
                     gated_ex, t_ex = _is_page_gated(ex_pg)
                     if gated_ex:
                         is_gated = True
@@ -3167,66 +3557,103 @@ def auto_sniff_with_chrome(
                         except Exception:
                             pass
                         # Scan tracks FIRST so we know the main player iframe & expected episode duration
-                        collector.scan_dom_tracks([ex_pg])
-                        collector.scan_dom_media([ex_pg])
+                        collector.scan_dom_tracks([ex_pg], cancel_event=cancel_event, deadline=soft_deadline)
+                        collector.scan_dom_media([ex_pg], cancel_event=cancel_event, deadline=soft_deadline)
+                        collector.drain_pending(cancel_event=cancel_event, deadline=soft_deadline)
 
                         if not collector._has_matching_episode_video():
                             _trigger_page_playback(ex_pg, preferred_frame_urls=collector.sub_frame_urls, allow_iframe_click=False)
                             for _ in range(4):
                                 check_cancel(cancel_event)
+                                if time.monotonic() > soft_deadline:
+                                    break
                                 ex_pg.wait_for_timeout(1000)
-                                collector.scan_dom_media([ex_pg])
+                                collector.drain_pending(cancel_event=cancel_event, deadline=soft_deadline)
+                                collector.scan_dom_media([ex_pg], cancel_event=cancel_event, deadline=soft_deadline)
                                 if collector._has_matching_episode_video():
                                     break
 
                 # 2. If full-length video still not captured (or no open matching tab), open a fresh temp tab & listen from load start
                 need_fresh_tab = (not existing_matches) or (not collector._has_matching_episode_video() and not is_gated)
-                if need_fresh_tab:
+                if need_fresh_tab and time.monotonic() <= soft_deadline:
+                    check_cancel(cancel_event)
+                    before_ids = _cdp_list_target_ids(cdp_url) if is_cdp else set()
                     temp_page = ctx.new_page() if is_cdp else (ctx.pages[0] if ctx.pages else ctx.new_page())
-                    watched_pages.append(temp_page)
+                    if is_cdp:
+                        after_ids = _cdp_list_target_ids(cdp_url)
+                        temp_target_ids.update(after_ids - before_ids)
                     try:
-                        temp_page.goto(target_url, wait_until="domcontentloaded", timeout=35000)
-                    except Exception as nav_err:
-                        log(f"⚠️ Хуудас ачаалах анхааруулга: {type(nav_err).__name__}")
+                        temp_page.set_default_timeout(8000)
+                        temp_page.set_default_navigation_timeout(20000)
+                    except Exception:
+                        pass
+                    _attach_page_listeners(temp_page)
+                    try:
+                        temp_page.bring_to_front()
+                    except Exception:
+                        pass
 
-                    temp_page.wait_for_timeout(1800)
+                    log("🌐 Ангийн хуудсыг Chrome таб дээр ачаалж байна...")
+                    try:
+                        temp_page.goto(target_url, wait_until="domcontentloaded", timeout=18000)
+                    except Exception as nav_err:
+                        check_cancel(cancel_event)
+                        if watchdog_timed_out:
+                            raise RuntimeError("Хуудас ачаалах хугацаа хэтэрлээ (Chrome timeout).")
+                        log(f"⚠️ Хуудас ачаалах анхааруулга ({type(nav_err).__name__}) — ачаалсан хэсгээс үргэлжлүүлж байна...")
+
+                    check_cancel(cancel_event)
+                    temp_page.wait_for_timeout(1500)
+                    collector.drain_pending(cancel_event=cancel_event, deadline=soft_deadline)
                     gated_new, t_new = _is_page_gated(temp_page)
                     if gated_new:
                         is_gated = True
                     else:
                         _capture_meta(temp_page, t_new)
-                        collector.scan_dom_tracks([temp_page])
-                        _trigger_page_playback(temp_page, preferred_frame_urls=collector.sub_frame_urls, allow_iframe_click=False)
+                        if not collector._has_matching_episode_video():
+                            log("🔎 Видео болон хадмалын урсгал хайж байна...")
+                        collector.scan_dom_tracks([temp_page], cancel_event=cancel_event, deadline=soft_deadline)
+                        collector.scan_dom_media([temp_page], cancel_event=cancel_event, deadline=soft_deadline)
+                        collector.drain_pending(cancel_event=cancel_event, deadline=soft_deadline)
 
-                        for step in range(max(4, int(wait_seconds))):
-                            check_cancel(cancel_event)
-                            temp_page.wait_for_timeout(1000)
-                            if step in (2, 5) and not collector._has_matching_episode_video():
-                                _trigger_page_playback(
-                                    temp_page,
-                                    preferred_frame_urls=collector.sub_frame_urls,
-                                    allow_iframe_click=(step == 5),
-                                )
-                            if step % 2 == 1:
-                                try:
-                                    save_profile_cookies(ctx.cookies(), prof)
-                                except Exception:
-                                    pass
-                                collector.scan_dom_tracks([temp_page])
-                                collector.scan_dom_media([temp_page])
-                            has_vid = collector._has_matching_episode_video()
-                            has_sub = bool(collector.captured_subs)
-                            if has_vid and has_sub and step >= 2:
-                                break
-                            if has_vid and step >= 5:
-                                break
+                        if not (collector._has_matching_episode_video() and collector._has_any_subtitles()):
+                            _trigger_page_playback(temp_page, preferred_frame_urls=collector.sub_frame_urls, allow_iframe_click=False)
+                            max_steps = max(4, int(wait_seconds))
+                            for step in range(max_steps):
+                                check_cancel(cancel_event)
+                                if watchdog_timed_out or time.monotonic() > soft_deadline:
+                                    break
+                                temp_page.wait_for_timeout(1000)
+                                collector.drain_pending(cancel_event=cancel_event, deadline=soft_deadline)
+                                if step in (2, 5) and not collector._has_matching_episode_video():
+                                    _trigger_page_playback(
+                                        temp_page,
+                                        preferred_frame_urls=collector.sub_frame_urls,
+                                        allow_iframe_click=(step == 5),
+                                    )
+                                if step % 2 == 1:
+                                    try:
+                                        save_profile_cookies(ctx.cookies(), prof)
+                                    except Exception:
+                                        pass
+                                    collector.scan_dom_tracks([temp_page], cancel_event=cancel_event, deadline=soft_deadline)
+                                    collector.scan_dom_media([temp_page], cancel_event=cancel_event, deadline=soft_deadline)
+                                if step in (4, 8) and not collector._has_matching_episode_video():
+                                    log(f"⏳ Видео тоглуулагчийг хүлээж байна ({step}/{max_steps} сек)...")
+                                has_vid = collector._has_matching_episode_video()
+                                has_sub = collector._has_any_subtitles()
+                                if has_vid and has_sub and step >= 1:
+                                    break
+                                if has_vid and step >= 4:
+                                    break
 
                         try:
                             save_profile_cookies(ctx.cookies(), prof)
                         except Exception:
                             pass
-                        collector.scan_dom_tracks([temp_page])
-                        collector.scan_dom_media([temp_page])
+                        collector.drain_pending(cancel_event=cancel_event, deadline=soft_deadline)
+                        collector.scan_dom_tracks([temp_page], cancel_event=cancel_event, deadline=soft_deadline)
+                        collector.scan_dom_media([temp_page], cancel_event=cancel_event, deadline=soft_deadline)
                         try:
                             _capture_meta(temp_page, (temp_page.title() or "").strip())
                         except Exception:
@@ -3236,17 +3663,28 @@ def auto_sniff_with_chrome(
                     save_profile_cookies(ctx.cookies(), prof)
                 except Exception:
                     pass
+            except TaskCancelled:
+                raise
+            except Exception:
+                check_cancel(cancel_event)
+                if watchdog_timed_out and not (collector.captured_subs or collector.captured_hls or collector.captured_mp4):
+                    raise RuntimeError("Ангийн хуудас ачаалах хугацаа хэтэрлээ (Chrome tab timeout).")
+                if not (collector.captured_subs or collector.captured_hls or collector.captured_mp4):
+                    raise
             finally:
-                try:
-                    ctx.remove_listener("response", _ctx_resp_handler)
-                except Exception:
-                    pass
+                sniff_done.set()
+                _detach_page_listeners(ex_pg)
+                _detach_page_listeners(temp_page)
                 if is_cdp:
+                    closed_ok = False
                     try:
                         if temp_page is not None and not temp_page.is_closed():
-                            temp_page.close()
+                            temp_page.close(run_before_unload=False)
+                        closed_ok = True
                     except Exception:
-                        pass
+                        closed_ok = False
+                    if not closed_ok and temp_target_ids:
+                        _cdp_force_close_targets(cdp_url, temp_target_ids)
                     try:
                         if browser is not None:
                             browser.close()
@@ -3730,6 +4168,7 @@ def capture_from_browser(
             ctx = launch_persistent_browser(p, profile_dir, headless=False)
             try:
                 ctx.on("response", collector.on_response)
+                ctx.on("requestfinished", collector.on_request_finished)
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 try:
                     page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
@@ -3741,6 +4180,7 @@ def capture_from_browser(
                         raise TaskCancelled("Хэрэглэгч үйлдлийг зогсоолоо.")
                     if stop_event is not None and stop_event.is_set():
                         break
+                    collector.drain_pending(cancel_event=cancel_event)
                     open_pages = [pg for pg in ctx.pages if not pg.is_closed()]
                     if not open_pages:
                         break
@@ -3764,9 +4204,10 @@ def capture_from_browser(
                     save_profile_cookies(ctx.cookies(), profile_dir)
                 except Exception:
                     pass
+                collector.drain_pending(cancel_event=cancel_event)
                 alive_pages = [pg for pg in ctx.pages if not pg.is_closed()]
-                collector.scan_dom_media(alive_pages)
-                collector.scan_dom_tracks(alive_pages)
+                collector.scan_dom_media(alive_pages, cancel_event=cancel_event)
+                collector.scan_dom_tracks(alive_pages, cancel_event=cancel_event)
             finally:
                 try:
                     ctx.close()
@@ -4070,14 +4511,17 @@ def extract_ytdlp_info(
     cancel_event: Optional[threading.Event] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    ytdlp = find_executable("yt-dlp")
-    if not ytdlp:
+    ytdlp_cmd = _ytdlp_cmd_prefix()
+    if not ytdlp_cmd:
         raise RuntimeError("yt-dlp олдсонгүй. hanime.tv-ээс бусад сайтад yt-dlp шаардлагатай.")
     log = log_cb or (lambda _m: None)
     check_cancel(cancel_event)
 
     log("🔎 yt-dlp ашиглан видеоны мэдээлэл шалгаж байна...")
-    cmd = [ytdlp, "--dump-single-json", "--no-playlist", "--no-warnings"]
+    cmd = [*ytdlp_cmd, "--dump-single-json", "--no-playlist", "--no-warnings"]
+    ffmpeg_bin = find_executable("ffmpeg")
+    if ffmpeg_bin:
+        cmd.extend(["--ffmpeg-location", os.path.dirname(ffmpeg_bin)])
     cookie_file = ensure_profile_cookies_synced(profile_dir)
     if cookie_file:
         cmd.extend(["--cookies", cookie_file])
@@ -4135,6 +4579,7 @@ def extract_video_info(
     extra_headers: Optional[dict] = None,
     profile_dir: Optional[str] = None,
     allowed_sub_langs: Optional[set[str]] = None,
+    prefer_chrome: bool = False,
     cancel_event: Optional[threading.Event] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> dict:
@@ -4189,6 +4634,15 @@ def extract_video_info(
             pass
 
     log = log_cb or (lambda _m: None)
+    if prefer_chrome and sync_playwright is not None:
+        return auto_sniff_with_chrome(
+            url,
+            profile_dir=profile_dir,
+            allowed_sub_langs=allowed_sub_langs,
+            wait_seconds=12,
+            cancel_event=cancel_event,
+            log_cb=log_cb,
+        )
     try:
         return extract_ytdlp_info(
             url,
@@ -4591,6 +5045,21 @@ def download_hls_video(
                 audio_codec = codec_lines[0] if codec_lines else ""
             except Exception:
                 audio_codec = ""
+        else:
+            try:
+                pr = subprocess.run(
+                    [
+                        ffmpeg, "-hide_banner",
+                        "-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto",
+                        "-i", a_rel,
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                    cwd=cache_dir, **_subprocess_kwargs(),
+                )
+                m_ac = re.search(r"Audio:\s*([a-zA-Z0-9_]+)", pr.stderr or "")
+                audio_codec = m_ac.group(1).lower() if m_ac else ""
+            except Exception:
+                audio_codec = ""
 
         # AAC/MP3 copies losslessly; Opus/Vorbis/etc. converts audio to universal AAC so Windows Media Player always has sound
         if audio_codec and audio_codec not in ("aac", "mp3"):
@@ -4701,8 +5170,8 @@ def download_ytdlp_video(
     progress_cb: Optional[Callable[[dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> tuple[str, list[str]]:
-    ytdlp = find_executable("yt-dlp")
-    if not ytdlp:
+    ytdlp_cmd = _ytdlp_cmd_prefix()
+    if not ytdlp_cmd:
         raise RuntimeError("yt-dlp олдсонгүй.")
     log = log_cb or (lambda _m: None)
     prog = progress_cb or (lambda _d: None)
@@ -4718,13 +5187,16 @@ def download_ytdlp_video(
         else "bestvideo+bestaudio/best"
     )
     cmd = [
-        ytdlp,
+        *ytdlp_cmd,
         "--no-playlist",
         "--newline",
         "-f", fmt,
         "--merge-output-format", "mp4",
         "-o", out_tmpl,
     ]
+    ffmpeg_bin = find_executable("ffmpeg")
+    if ffmpeg_bin:
+        cmd.extend(["--ffmpeg-location", os.path.dirname(ffmpeg_bin)])
     cookie_file = ensure_profile_cookies_synced(profile_dir)
     if cookie_file:
         cmd.extend(["--cookies", cookie_file])

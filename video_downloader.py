@@ -1461,7 +1461,9 @@ class VideoDownloaderGUI(ctk.CTk):
         )
 
     def show_extension_setup(self):
-        ext_dir = os.path.abspath(resource_path("chrome_extension"))
+        app_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+        top_ext = os.path.join(app_dir, "chrome_extension")
+        ext_dir = os.path.abspath(top_ext if os.path.isdir(top_ext) else resource_path("chrome_extension"))
         try:
             self.clipboard_clear()
             self.clipboard_append(ext_dir)
@@ -2223,6 +2225,7 @@ class VideoDownloaderGUI(ctk.CTk):
             succeeded: list[str] = []
             failed: list[tuple[str, str]] = []
             total_eps = len(episodes)
+            use_chrome_directly = bool((self.verified_info or {}).get("site") == "browser-capture")
             try:
                 for idx_ep, ep in enumerate(episodes, start=1):
                     core.check_cancel(self.cancel_event)
@@ -2239,7 +2242,10 @@ class VideoDownloaderGUI(ctk.CTk):
                             ep_label_override=ep_lbl,
                             batch_prefix=prefix,
                             is_batch=True,
+                            prefer_chrome=use_chrome_directly,
                         )
+                        if (self.verified_info or {}).get("site") == "browser-capture":
+                            use_chrome_directly = True
                         succeeded.append(ep_lbl)
                         self.log(f"✅ {prefix}{ep_lbl} дууслаа → {ep_dir} ({', '.join(summary_files)})")
                     except core.TaskCancelled:
@@ -2289,6 +2295,7 @@ class VideoDownloaderGUI(ctk.CTk):
         ep_label_override: str = "",
         batch_prefix: str = "",
         is_batch: bool = False,
+        prefer_chrome: bool = False,
     ) -> tuple[str, str, list[str]]:
         mode = opts["mode"]
         selected_quality = opts["selected_quality"]
@@ -2369,6 +2376,7 @@ class VideoDownloaderGUI(ctk.CTk):
                         extra_headers=extra_headers,
                         profile_dir=BROWSER_PROFILE_DIR,
                         allowed_sub_langs=allowed_sub_langs,
+                        prefer_chrome=prefer_chrome,
                         cancel_event=self.cancel_event,
                         log_cb=self.log,
                     )
