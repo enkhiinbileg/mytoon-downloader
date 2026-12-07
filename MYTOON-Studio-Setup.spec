@@ -1,0 +1,63 @@
+# -*- mode: python ; coding: utf-8 -*-
+
+a = Analysis(
+    ["installer_gui.py"],
+    pathex=[],
+    binaries=[],
+    datas=[
+        ("logo.ico", "."),
+        ("dist/MYTOON-Studio-Windows.zip", "."),
+    ],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "customtkinter",
+        "PIL",
+        "httpx",
+        "playwright",
+        "yt_dlp",
+        "cv2",
+        "numpy",
+        "faster_whisper",
+        "ctranslate2",
+        "onnxruntime",
+        "rapidocr_onnxruntime",
+        "nvidia",
+        "torch",
+        "scipy",
+        "matplotlib",
+        "pandas",
+        "lxml",
+        "bs4",
+        "unittest",
+        "pytest",
+    ],
+    noarchive=False,
+    optimize=0,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="MYTOON-Studio-Setup",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=["logo.ico"],
+)

@@ -18,7 +18,9 @@ DIST_DIR = os.path.join(ROOT, "dist")
 BUILD_DIR = os.path.join(ROOT, "build")
 APP_DIR = os.path.join(DIST_DIR, "MYTOON-Studio")
 ZIP_PATH = os.path.join(DIST_DIR, "MYTOON-Studio-Windows.zip")
+SETUP_EXE_PATH = os.path.join(DIST_DIR, "MYTOON-Studio-Setup.exe")
 SPEC_PATH = os.path.join(ROOT, "MYTOON-Studio.spec")
+SETUP_SPEC_PATH = os.path.join(ROOT, "MYTOON-Studio-Setup.spec")
 
 
 README_TEXT = """============================================================
@@ -122,9 +124,25 @@ def main():
         for f in fs
     ) / 1048576.0
     zip_mb = os.path.getsize(ZIP_PATH) / 1048576.0
-    print(f"==> 4/4: DONE!")
+
+    print("==> 4/5: Building single-file Setup Installer (MYTOON-Studio-Setup.exe)...")
+    if os.path.isfile(SETUP_SPEC_PATH):
+        res_setup = subprocess.run(
+            [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", SETUP_SPEC_PATH],
+            cwd=ROOT,
+        )
+        if res_setup.returncode != 0:
+            raise SystemExit(f"Setup PyInstaller failed with exit code {res_setup.returncode}")
+
+    if os.path.isdir(BUILD_DIR):
+        shutil.rmtree(BUILD_DIR, ignore_errors=True)
+
+    setup_mb = os.path.getsize(SETUP_EXE_PATH) / 1048576.0 if os.path.isfile(SETUP_EXE_PATH) else 0.0
+    print("==> 5/5: DONE!")
     print(f"    Folder : {APP_DIR} ({folder_mb:.1f} MB, {file_count} files)")
     print(f"    ZIP    : {ZIP_PATH} ({zip_mb:.1f} MB)")
+    if setup_mb > 0:
+        print(f"    SETUP  : {SETUP_EXE_PATH} ({setup_mb:.1f} MB)")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Optional
 
@@ -53,7 +54,16 @@ DEFAULT_SETTINGS = {
     "translate_mn": False,
     "resume": True,
     "organize_folders": True,
+    "notify_complete": True,
+    "post_action": "Юу ч хийхгүй",
 }
+
+POST_ACTIONS = [
+    "Юу ч хийхгүй",
+    "Хавтас нээх",
+    "Компьютер унтуулах (Sleep)",
+    "Компьютер унтраах (Shutdown)",
+]
 
 SUB_LANG_MODES = {
     "Англи / Япон (EN/JA)": {
@@ -98,22 +108,36 @@ class VideoDownloaderGUI(ctk.CTk):
         self._drain_after_id = super().after(30, self._drain_ui_queue)
 
         self.title("MYTOON Video Studio — Video & SRT Downloader")
-        self.geometry("1260x860")
-        self.minsize(1060, 740)
-        self.configure(fg_color="#06070A")
+        self.update_idletasks()
+        try:
+            scale = float(self._get_window_scaling())
+        except Exception:
+            scale = 1.0
+        eff_sw = int(self.winfo_screenwidth() / max(scale, 0.5))
+        eff_sh = int(self.winfo_screenheight() / max(scale, 0.5))
+        init_w = min(1260, max(1060, eff_sw - 48))
+        init_h = min(840, max(680, eff_sh - 76))
+        self.geometry(f"{init_w}x{init_h}")
+        self.minsize(min(1040, init_w), min(680, init_h))
+        self.configure(fg_color="#07090E")
 
-        # Studio Dark Design Tokens (matching MYTOON Pro)
+        # Studio Dark Design Tokens — 1 Brand Accent (Crimson) + Neutral Surfaces + Semantic Status
         self.CRIMSON = "#E61919"
-        self.CRIMSON_DARK = "#A81212"
-        self.BG_PANEL = "#0B0D13"
-        self.BG_CARD = "#12151E"
-        self.SURFACE = "#171B26"
-        self.BORDER = "#222736"
+        self.CRIMSON_DARK = "#B91C1C"
+        self.BG_ROOT = "#07090E"
+        self.BG_PANEL = "#0C0F16"
+        self.BG_CARD = "#121621"
+        self.SURFACE = "#171C2A"
+        self.SURFACE_HOVER = "#20273A"
+        self.BORDER = "#1F2536"
+        self.BORDER_LIGHT = "#2C354B"
         self.TEXT_MAIN = "#F1F5F9"
-        self.TEXT_MUTED = "#94A3B8"
+        self.TEXT_SUB = "#CBD5E1"
+        self.TEXT_MUTED = "#8B98AD"
         self.GREEN = "#10B981"
         self.AMBER = "#F59E0B"
         self.BLUE = "#3B82F6"
+        self.RED_SOFT = "#F87171"
 
         os.makedirs(APP_DATA_DIR, exist_ok=True)
         self.settings = self.load_settings()
@@ -124,6 +148,7 @@ class VideoDownloaderGUI(ctk.CTk):
         self.cancel_event = threading.Event()
         self.capture_stop_event = threading.Event()
         self.verified_info: Optional[dict] = None
+        self._verified_at: float = 0.0
         self.parsed_extra_headers: dict[str, str] = {}
         self.local_video_path: Optional[str] = None
         self.last_output_dir: Optional[str] = None
@@ -131,6 +156,13 @@ class VideoDownloaderGUI(ctk.CTk):
         self._poster_ctk_image = None
         self._task_started_at = 0.0
         self._srt_preview_lines = 0
+        self._advanced_open = False
+        self._speed_history: list[float] = []
+        self._queue_items: list[dict] = []
+        self._queue_card_refs: dict[str, dict] = {}
+        self._log_error_count = 0
+        self._last_error_context: Optional[dict] = None
+        self._last_failed_batch: Optional[tuple[str, list[dict]]] = None
 
         # Detect hardware once in background or quickly
         _, _, self.hw_label = core.detect_whisper_device("auto")
@@ -147,6 +179,7 @@ class VideoDownloaderGUI(ctk.CTk):
         self._refresh_chrome_badge()
         self._bridge_server = None
         self._start_extension_bridge()
+        self._check_ytdlp_update_bg()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ------------------------------------------------------------------
@@ -222,6 +255,8 @@ class VideoDownloaderGUI(ctk.CTk):
                 "translate_mn": False,
                 "resume": bool(self.resume_var.get()),
                 "organize_folders": bool(self.organize_folders_var.get()),
+                "notify_complete": bool(self.notify_complete_var.get()),
+                "post_action": self.post_action_menu.get(),
             }
             self.settings = data
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
@@ -274,12 +309,12 @@ class VideoDownloaderGUI(ctk.CTk):
         self.on_close()
 
     # ------------------------------------------------------------------
-    # Build Sidebar
+    # Build Sidebar (Clean Preview + Settings — URL & Tools moved to Top Command Bar)
     # ------------------------------------------------------------------
     def _build_sidebar(self):
         self.sidebar_container = ctk.CTkFrame(
-            self, width=385, corner_radius=0, fg_color=self.BG_PANEL,
-            border_width=1, border_color="#181C26",
+            self, width=340, corner_radius=0, fg_color=self.BG_PANEL,
+            border_width=1, border_color="#161B26",
         )
         self.sidebar_container.grid(row=0, column=0, sticky="nsew")
         self.sidebar_container.grid_propagate(False)
@@ -288,7 +323,7 @@ class VideoDownloaderGUI(ctk.CTk):
 
         # Brand Header
         brand = ctk.CTkFrame(self.sidebar_container, fg_color="transparent")
-        brand.grid(row=0, column=0, padx=18, pady=(16, 8), sticky="ew")
+        brand.grid(row=0, column=0, padx=16, pady=(14, 8), sticky="ew")
         brand.grid_columnconfigure(1, weight=1)
 
         try:
@@ -298,38 +333,38 @@ class VideoDownloaderGUI(ctk.CTk):
                 ico_path = resource_path("logo.ico")
                 if os.path.exists(ico_path):
                     self.after(200, lambda p=ico_path: self.iconbitmap(p) if not self._closing and self.winfo_exists() and os.path.exists(p) else None)
-                ctk_logo = ctk.CTkImage(light_image=logo_img, dark_image=logo_img, size=(62, 38))
-                ctk.CTkLabel(brand, image=ctk_logo, text="").grid(row=0, column=0, rowspan=2, padx=(0, 12), sticky="w")
+                ctk_logo = ctk.CTkImage(light_image=logo_img, dark_image=logo_img, size=(54, 34))
+                ctk.CTkLabel(brand, image=ctk_logo, text="").grid(row=0, column=0, rowspan=2, padx=(0, 10), sticky="w")
             else:
                 ctk.CTkLabel(
-                    brand, text="V", width=44, height=44, corner_radius=10,
-                    fg_color=self.CRIMSON, font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold"),
+                    brand, text="V", width=40, height=40, corner_radius=10,
+                    fg_color=self.CRIMSON, font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
                     text_color="white",
-                ).grid(row=0, column=0, rowspan=2, padx=(0, 12), sticky="w")
+                ).grid(row=0, column=0, rowspan=2, padx=(0, 10), sticky="w")
         except Exception:
             pass
 
         ctk.CTkLabel(
             brand, text="MYTOON VIDEO", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=19, weight="bold"), text_color="white",
+            font=ctk.CTkFont(family="Segoe UI", size=17, weight="bold"), text_color="white",
         ).grid(row=0, column=1, sticky="sw")
 
         ctk.CTkLabel(
-            brand, text="VIDEO & SRT STUDIO v1.0", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.CRIMSON,
+            brand, text="VIDEO & SRT STUDIO v2.0", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"), text_color=self.CRIMSON,
         ).grid(row=1, column=1, sticky="nw")
 
         if self.allow_home:
             self.home_button = ctk.CTkButton(
                 brand,
                 text="← Цэс",
-                width=64,
-                height=30,
+                width=62,
+                height=28,
                 corner_radius=8,
                 fg_color=self.SURFACE,
-                hover_color="#252B3B",
+                hover_color=self.SURFACE_HOVER,
                 border_width=1,
-                border_color="#2E364A",
+                border_color=self.BORDER_LIGHT,
                 font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
                 text_color=self.TEXT_MAIN,
                 command=self.go_home,
@@ -338,235 +373,70 @@ class VideoDownloaderGUI(ctk.CTk):
 
         # Scrollable Sidebar Content
         self.sidebar = ctk.CTkScrollableFrame(
-            self.sidebar_container, width=360, corner_radius=0, fg_color="transparent",
-            scrollbar_button_color="#1E2330", scrollbar_button_hover_color="#2D3548",
+            self.sidebar_container, width=318, corner_radius=0, fg_color="transparent",
+            scrollbar_button_color="#1E2434", scrollbar_button_hover_color="#2D364D",
         )
         self.sidebar.grid(row=1, column=0, sticky="nsew", padx=2, pady=(0, 6))
         self.sidebar.grid_columnconfigure(0, weight=1)
 
-        # --- CARD 1: URL Input & Local File Tools ---
-        url_card = ctk.CTkFrame(
-            self.sidebar, corner_radius=14, fg_color=self.BG_CARD,
-            border_width=1, border_color=self.BORDER,
-        )
-        url_card.grid(row=0, column=0, padx=12, pady=(6, 8), sticky="ew")
-        url_card.grid_columnconfigure(0, weight=1)
-
-        url_hdr = ctk.CTkFrame(url_card, fg_color="transparent")
-        url_hdr.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
-        url_hdr.grid_columnconfigure(0, weight=1)
-
-        ctk.CTkLabel(
-            url_hdr, text="ВИДЕО ХАЯГ (URL / .m3u8 / cURL)", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
-        ).grid(row=0, column=0, sticky="w")
-
-        hdr_btns = ctk.CTkFrame(url_hdr, fg_color="transparent")
-        hdr_btns.grid(row=0, column=1, sticky="e")
-
-        ctk.CTkButton(
-            hdr_btns, text="? Заавар", width=62, height=24, corner_radius=6,
-            command=self.show_stream_guide, fg_color="#0F172A", hover_color="#1E293B",
-            border_width=1, border_color="#334155",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#60A5FA",
-        ).pack(side="left", padx=(0, 5))
-
-        ctk.CTkButton(
-            hdr_btns, text="Хуулж шалгах", width=94, height=24, corner_radius=6,
-            command=self.paste_url_and_verify, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color="#2E364A",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#E2E8F0",
-        ).pack(side="left")
-
-        url_row = ctk.CTkFrame(url_card, fg_color="transparent")
-        url_row.grid(row=1, column=0, padx=14, pady=(0, 6), sticky="ew")
-        url_row.grid_columnconfigure(0, weight=1)
-
-        self.url_entry = ctk.CTkEntry(
-            url_row, placeholder_text="hanime.tv / .m3u8 / .mp4 / Copy as cURL...", height=38,
-            fg_color="#090B10", border_color="#262C3D", corner_radius=9,
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="white",
-        )
-        self.url_entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
-        self.url_entry.bind("<Return>", lambda _e: self.verify_url())
-
-        self.verify_button = ctk.CTkButton(
-            url_row, text="Шалгах", width=72, height=38, corner_radius=9,
-            command=self.verify_url, fg_color=self.CRIMSON, hover_color=self.CRIMSON_DARK,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        )
-        self.verify_button.grid(row=0, column=1, sticky="e")
-
-        # Optional Referer & Custom Filename (for direct .m3u8 / .mp4 from any browser)
-        extra_row = ctk.CTkFrame(url_card, fg_color="transparent")
-        extra_row.grid(row=2, column=0, padx=14, pady=(0, 8), sticky="ew")
-        extra_row.grid_columnconfigure(0, weight=1)
-        extra_row.grid_columnconfigure(1, weight=1)
-
-        self.referer_entry = ctk.CTkEntry(
-            extra_row, placeholder_text="Referer (заавал биш)", height=30,
-            fg_color="#090B10", border_color="#222736", corner_radius=7,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color="#CBD5E1",
-        )
-        self.referer_entry.grid(row=0, column=0, padx=(0, 4), sticky="ew")
-
-        self.custom_name_entry = ctk.CTkEntry(
-            extra_row, placeholder_text="Файлын нэр (заавал биш)", height=30,
-            fg_color="#090B10", border_color="#222736", corner_radius=7,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color="#CBD5E1",
-        )
-        self.custom_name_entry.grid(row=0, column=1, padx=(4, 0), sticky="ew")
-
-        # Persistent Chrome Session Status + Controls
-        chrome_status_row = ctk.CTkFrame(url_card, fg_color="transparent")
-        chrome_status_row.grid(row=3, column=0, padx=14, pady=(2, 4), sticky="ew")
-        chrome_status_row.grid_columnconfigure(0, weight=1)
-
-        self.chrome_status_label = ctk.CTkLabel(
-            chrome_status_row, text="○ Chrome: Нэвтрээгүй", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
-        )
-        self.chrome_status_label.grid(row=0, column=0, sticky="w")
-
-        self.chrome_clear_btn = ctk.CTkButton(
-            chrome_status_row, text="Цэвэрлэх", width=62, height=20, corner_radius=6,
-            command=self.clear_chrome_session, fg_color="transparent", hover_color="#2A1215",
-            border_width=1, border_color="#3F2428",
-            font=ctk.CTkFont(family="Segoe UI", size=10), text_color="#FCA5A5",
-        )
-        self.chrome_clear_btn.grid(row=0, column=1, sticky="e")
-
-        chrome_row = ctk.CTkFrame(url_card, fg_color="transparent")
-        chrome_row.grid(row=4, column=0, padx=14, pady=(0, 8), sticky="ew")
-        chrome_row.grid_columnconfigure(0, weight=3)
-        chrome_row.grid_columnconfigure(1, weight=2)
-        chrome_row.grid_columnconfigure(2, weight=1)
-
-        self.browser_capture_btn = ctk.CTkButton(
-            chrome_row, text="🌐 Chrome-оор нэвтрэх", height=34, corner_radius=8,
-            command=self.open_chrome_login, fg_color="#1D4ED8", hover_color="#1E40AF",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="white",
-        )
-        self.browser_capture_btn.grid(row=0, column=0, padx=(0, 4), sticky="ew")
-
-        self.chrome_grab_btn = ctk.CTkButton(
-            chrome_row, text="📥 Табаас авах", height=34, corner_radius=8,
-            command=self.grab_chrome_tab_and_verify, fg_color="#0F2922", hover_color="#134E4A",
-            border_width=1, border_color="#059669", state="disabled",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#34D399",
-        )
-        self.chrome_grab_btn.grid(row=0, column=1, padx=(2, 4), sticky="ew")
-
-        self.chrome_close_btn = ctk.CTkButton(
-            chrome_row, text="✓ Хаах", width=56, height=34, corner_radius=8,
-            command=self.close_chrome_login, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color="#2E364A", state="disabled",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#CBD5E1",
-        )
-        self.chrome_close_btn.grid(row=0, column=2, sticky="ew")
-
-        # Full Series / All Episodes Batch Button
-        self.series_btn = ctk.CTkButton(
-            url_card, text="📚 Цувралын бүх ангийг хайх / татах", height=34, corner_radius=8,
-            command=self.open_series_downloader, fg_color="#312E81", hover_color="#3730A3",
-            border_width=1, border_color="#6366F1",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#E0E7FF",
-        )
-        self.series_btn.grid(row=5, column=0, padx=14, pady=(0, 8), sticky="ew")
-
-        # Quick local tools + Extension row
-        local_row = ctk.CTkFrame(url_card, fg_color="transparent")
-        local_row.grid(row=6, column=0, padx=14, pady=(0, 12), sticky="ew")
-        local_row.grid_columnconfigure(0, weight=1)
-        local_row.grid_columnconfigure(1, weight=1)
-        local_row.grid_columnconfigure(2, weight=1)
-
-        self.pick_local_video_btn = ctk.CTkButton(
-            local_row, text="🎬 Локал", height=30, corner_radius=7,
-            command=self.pick_local_video, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color="#2E364A",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#CBD5E1",
-        )
-        self.pick_local_video_btn.grid(row=0, column=0, padx=(0, 3), sticky="ew")
-
-        self.translate_existing_srt_btn = ctk.CTkButton(
-            local_row, text="🌍 Орчуулах", height=30, corner_radius=7,
-            command=self.translate_existing_srt, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color="#2E364A",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#34D399",
-        )
-        self.translate_existing_srt_btn.grid(row=0, column=1, padx=3, sticky="ew")
-
-        self.ext_setup_btn = ctk.CTkButton(
-            local_row, text="🧩 Extension", height=30, corner_radius=7,
-            command=self.show_extension_setup, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color="#2E364A",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#94A3B8",
-        )
-        self.ext_setup_btn.grid(row=0, column=2, padx=(3, 0), sticky="ew")
-
-        # --- CARD 2: Media Preview Card ---
+        # --- CARD 1: Media Preview Card (Front and Center!) ---
         info_card = ctk.CTkFrame(
             self.sidebar, corner_radius=14, fg_color=self.BG_CARD,
             border_width=1, border_color=self.BORDER,
         )
-        info_card.grid(row=1, column=0, padx=12, pady=6, sticky="ew")
+        info_card.grid(row=0, column=0, padx=10, pady=(4, 8), sticky="ew")
         info_card.grid_columnconfigure(0, weight=1)
 
         badge_row = ctk.CTkFrame(info_card, fg_color="transparent")
-        badge_row.grid(row=0, column=0, padx=14, pady=(10, 4), sticky="ew")
+        badge_row.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
         badge_row.grid_columnconfigure(0, weight=1)
 
         self.site_badge_label = ctk.CTkLabel(
-            badge_row, text="● МЭДЭЭЛЭЛ ХҮЛЭЭГДЭЖ БАЙНА", anchor="w",
+            badge_row, text="● ХҮЛЭЭГДЭЖ БАЙНА", anchor="w",
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
         )
-        self.site_badge_label.grid(row=0, column=0, sticky="w")
+        self.site_badge_label.grid(row=0, column=0, padx=(0, 8), sticky="w")
 
+        hw_short = self.hw_label.replace("CUDA GPU (1x, float16)", "CUDA · FP16")
         self.hw_badge_label = ctk.CTkLabel(
-            badge_row, text=self.hw_label, anchor="e",
-            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
+            badge_row, text=hw_short, anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
             text_color="#34D399" if "CUDA" in self.hw_label else self.AMBER,
         )
         self.hw_badge_label.grid(row=0, column=1, sticky="e")
 
         self.preview_image_label = ctk.CTkLabel(
-            info_card, text="Хаяг оруулаад 'Шалгах' дарна уу", width=310, height=150,
-            fg_color="#080A0F", corner_radius=10,
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#475569",
+            info_card, text="Дээд талбарт линк оруулаад\n'Шалгах' эсвэл 'ЭХЛҮҮЛЭХ' дарна уу", width=278, height=144,
+            fg_color="#080A10", corner_radius=10,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color="#4E5D75",
         )
-        self.preview_image_label.grid(row=1, column=0, padx=14, pady=4, sticky="ew")
+        self.preview_image_label.grid(row=1, column=0, padx=12, pady=4, sticky="ew")
 
         self.video_title_label = ctk.CTkLabel(
-            info_card, text="Мэдээлэл байхгүй", anchor="w", justify="left",
+            info_card, text="Видео сонгогдоогүй", anchor="w", justify="left",
             font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            text_color=self.TEXT_MAIN, wraplength=310,
+            text_color=self.TEXT_MAIN, wraplength=278,
         )
-        self.video_title_label.grid(row=2, column=0, padx=14, pady=(6, 2), sticky="ew")
+        self.video_title_label.grid(row=2, column=0, padx=12, pady=(6, 2), sticky="ew")
 
         self.video_meta_label = ctk.CTkLabel(
-            info_card, text="Үргэлжлэх хугацаа: —  |  Хадмал: —", anchor="w",
+            info_card, text="Хугацаа: —  ·  Хадмал: —", anchor="w", justify="left", wraplength=278,
             font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_MUTED,
         )
-        self.video_meta_label.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
+        self.video_meta_label.grid(row=3, column=0, padx=12, pady=(0, 10), sticky="ew")
 
-        # --- CARD 3: Download Settings ---
+        # --- CARD 2: Download Settings ---
         dl_card = ctk.CTkFrame(
             self.sidebar, corner_radius=14, fg_color=self.BG_CARD,
             border_width=1, border_color=self.BORDER,
         )
-        dl_card.grid(row=2, column=0, padx=12, pady=6, sticky="ew")
+        dl_card.grid(row=1, column=0, padx=10, pady=6, sticky="ew")
         dl_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             dl_card, text="ТАТАЛТЫН ТОХИРГОО", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MUTED,
-        ).grid(row=0, column=0, padx=14, pady=(12, 6), sticky="w")
-
-        ctk.CTkLabel(
-            dl_card, text="Татах горим:", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#CBD5E1",
-        ).grid(row=1, column=0, padx=14, pady=(2, 4), sticky="w")
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
+        ).grid(row=0, column=0, padx=12, pady=(12, 6), sticky="w")
 
         self.mode_combo = ctk.CTkSegmentedButton(
             dl_card, values=["Видео + SRT", "Зөвхөн Видео", "Зөвхөн SRT"], height=34, corner_radius=8,
@@ -576,29 +446,28 @@ class VideoDownloaderGUI(ctk.CTk):
             command=lambda _v: self.save_settings(),
         )
         self.mode_combo.set(self.settings.get("mode", "Видео + SRT"))
-        self.mode_combo.grid(row=2, column=0, padx=14, pady=(0, 10), sticky="ew")
+        self.mode_combo.grid(row=1, column=0, padx=12, pady=(0, 10), sticky="ew")
 
-        # Quality + Threads side-by-side row
         qt_row = ctk.CTkFrame(dl_card, fg_color="transparent")
-        qt_row.grid(row=3, column=0, padx=14, pady=(0, 10), sticky="ew")
+        qt_row.grid(row=2, column=0, padx=12, pady=(0, 10), sticky="ew")
         qt_row.grid_columnconfigure(0, weight=1)
         qt_row.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
-            qt_row, text="Видео чанар:", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#CBD5E1",
+            qt_row, text="Чанар:", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
         ).grid(row=0, column=0, sticky="w", pady=(0, 4))
 
         ctk.CTkLabel(
             qt_row, text="Урсгал (Threads):", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#CBD5E1",
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
         ).grid(row=0, column=1, padx=(8, 0), sticky="w", pady=(0, 4))
 
         self.quality_menu = ctk.CTkOptionMenu(
-            qt_row, values=["1080p", "720p", "480p", "360p"], height=34, corner_radius=8,
-            fg_color="#090B10", button_color=self.SURFACE, button_hover_color="#252B3B",
+            qt_row, values=["1080p", "720p", "480p", "360p"], height=32, corner_radius=8,
+            fg_color="#090B10", button_color=self.SURFACE, button_hover_color=self.SURFACE_HOVER,
             dropdown_fg_color=self.BG_CARD, dropdown_hover_color=self.SURFACE,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=lambda _v: self.save_settings(),
         )
         saved_q = self.settings.get("quality", "1080p")
@@ -606,8 +475,8 @@ class VideoDownloaderGUI(ctk.CTk):
         self.quality_menu.grid(row=1, column=0, sticky="ew")
 
         self.threads_combo = ctk.CTkSegmentedButton(
-            qt_row, values=["4", "8", "12", "16"], height=34, corner_radius=8,
-            fg_color="#090B10", selected_color=self.SURFACE, selected_hover_color="#2A3144",
+            qt_row, values=["4", "8", "12", "16"], height=32, corner_radius=8,
+            fg_color="#090B10", selected_color=self.SURFACE_HOVER, selected_hover_color="#2C354D",
             unselected_color="#090B10", unselected_hover_color="#141824",
             font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
             command=lambda _v: self.save_settings(),
@@ -615,28 +484,27 @@ class VideoDownloaderGUI(ctk.CTk):
         self.threads_combo.set(str(self.settings.get("threads", "8")))
         self.threads_combo.grid(row=1, column=1, padx=(8, 0), sticky="ew")
 
-        # Save path
         ctk.CTkLabel(
             dl_card, text="Хадгалах хавтас:", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#CBD5E1",
-        ).grid(row=4, column=0, padx=14, pady=(0, 4), sticky="w")
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
+        ).grid(row=3, column=0, padx=12, pady=(0, 4), sticky="w")
 
         path_row = ctk.CTkFrame(dl_card, fg_color="transparent")
-        path_row.grid(row=5, column=0, padx=14, pady=(0, 10), sticky="ew")
+        path_row.grid(row=4, column=0, padx=12, pady=(0, 10), sticky="ew")
         path_row.grid_columnconfigure(0, weight=1)
 
         self.path_entry = ctk.CTkEntry(
-            path_row, placeholder_text="Хадгалах хавтас...", height=34, corner_radius=8,
-            fg_color="#090B10", border_color="#262C3D", font=ctk.CTkFont(family="Segoe UI", size=11),
+            path_row, placeholder_text="Хадгалах хавтас...", height=32, corner_radius=8,
+            fg_color="#090B10", border_color=self.BORDER_LIGHT, font=ctk.CTkFont(family="Segoe UI", size=11),
         )
         self.path_entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
         self.path_entry.insert(0, self.settings.get("save_path") or DEFAULT_SETTINGS["save_path"])
         self.path_entry.bind("<FocusOut>", lambda _e: self.save_settings())
 
         ctk.CTkButton(
-            path_row, text="Сонгох", width=68, height=34, corner_radius=8,
-            command=self.browse_folder, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color="#2E364A",
+            path_row, text="Сонгох", width=66, height=32, corner_radius=8,
+            command=self.browse_folder, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
         ).grid(row=0, column=1, sticky="e")
 
@@ -644,80 +512,105 @@ class VideoDownloaderGUI(ctk.CTk):
         ctk.CTkSwitch(
             dl_card, text="Тасалдсан таталтыг үргэлжлүүлэх (Resume)",
             variable=self.resume_var, command=self.save_settings,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color="#E2E8F0",
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
             progress_color=self.CRIMSON,
-        ).grid(row=6, column=0, padx=14, pady=(0, 8), sticky="w")
+        ).grid(row=5, column=0, padx=12, pady=(0, 7), sticky="w")
 
         self.organize_folders_var = ctk.BooleanVar(value=bool(self.settings.get("organize_folders", True)))
         ctk.CTkSwitch(
             dl_card, text="Анги бүрийг тусдаа хавтсанд эмхлэх",
             variable=self.organize_folders_var, command=self.save_settings,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color="#34D399",
-            progress_color=self.GREEN,
-        ).grid(row=7, column=0, padx=14, pady=(0, 12), sticky="w")
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
+            progress_color=self.CRIMSON,
+        ).grid(row=6, column=0, padx=12, pady=(0, 7), sticky="w")
 
-        # --- CARD 4: SRT Subtitle Settings ---
+        self.notify_complete_var = ctk.BooleanVar(value=bool(self.settings.get("notify_complete", True)))
+        ctk.CTkSwitch(
+            dl_card, text="Дуусахад Windows мэдэгдэл өгөх",
+            variable=self.notify_complete_var, command=self.save_settings,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
+            progress_color=self.CRIMSON,
+        ).grid(row=7, column=0, padx=12, pady=(0, 8), sticky="w")
+
+        pa_row = ctk.CTkFrame(dl_card, fg_color="transparent")
+        pa_row.grid(row=8, column=0, padx=12, pady=(0, 12), sticky="ew")
+        pa_row.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            pa_row, text="Дууссаны дараа:", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_MUTED,
+        ).grid(row=0, column=0, padx=(0, 8), sticky="w")
+
+        saved_pa = self.settings.get("post_action", "Юу ч хийхгүй")
+        if saved_pa not in POST_ACTIONS:
+            saved_pa = "Юу ч хийхгүй"
+        self.post_action_menu = ctk.CTkOptionMenu(
+            pa_row, values=POST_ACTIONS, height=28, corner_radius=7,
+            fg_color="#090B10", button_color=self.SURFACE, button_hover_color=self.SURFACE_HOVER,
+            dropdown_fg_color=self.BG_CARD, dropdown_hover_color=self.SURFACE,
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            command=lambda _v: self.save_settings(),
+        )
+        self.post_action_menu.set(saved_pa)
+        self.post_action_menu.grid(row=0, column=1, sticky="ew")
+
+        # --- CARD 3: SRT Subtitle Settings ---
         srt_card = ctk.CTkFrame(
             self.sidebar, corner_radius=14, fg_color=self.BG_CARD,
             border_width=1, border_color=self.BORDER,
         )
-        srt_card.grid(row=3, column=0, padx=12, pady=6, sticky="ew")
+        srt_card.grid(row=2, column=0, padx=10, pady=6, sticky="ew")
         srt_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             srt_card, text="SRT ХАДМАЛ ТОХИРГОО", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MUTED,
-        ).grid(row=0, column=0, padx=14, pady=(12, 6), sticky="w")
-
-        ctk.CTkLabel(
-            srt_card, text="Хадмалын хэл (SRT):", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#CBD5E1",
-        ).grid(row=1, column=0, padx=14, pady=(0, 4), sticky="w")
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
+        ).grid(row=0, column=0, padx=12, pady=(12, 6), sticky="w")
 
         saved_srt_lang = self.settings.get("srt_lang", "Англи / Япон (EN/JA)")
         if saved_srt_lang not in SUB_LANG_MODES:
             saved_srt_lang = "Англи / Япон (EN/JA)"
         self.srt_lang_menu = ctk.CTkOptionMenu(
-            srt_card, values=list(SUB_LANG_MODES.keys()), height=34, corner_radius=8,
-            fg_color="#090B10", button_color=self.SURFACE, button_hover_color="#252B3B",
+            srt_card, values=list(SUB_LANG_MODES.keys()), height=32, corner_radius=8,
+            fg_color="#090B10", button_color=self.SURFACE, button_hover_color=self.SURFACE_HOVER,
             dropdown_fg_color=self.BG_CARD, dropdown_hover_color=self.SURFACE,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=self._on_srt_lang_changed,
         )
         self.srt_lang_menu.set(saved_srt_lang)
-        self.srt_lang_menu.grid(row=2, column=0, padx=14, pady=(0, 10), sticky="ew")
+        self.srt_lang_menu.grid(row=1, column=0, padx=12, pady=(0, 8), sticky="ew")
 
         ctk.CTkLabel(
-            srt_card, text="SRT гаргах арга (бэлэн SRT байхгүй бол):", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#CBD5E1",
-        ).grid(row=3, column=0, padx=14, pady=(0, 4), sticky="w")
+            srt_card, text="SRT үүсгэх арга (бэлэн SRT байхгүй бол):", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_MUTED,
+        ).grid(row=2, column=0, padx=12, pady=(0, 4), sticky="w")
 
         self.srt_method_combo = ctk.CTkSegmentedButton(
-            srt_card, values=["Whisper AI", "Video OCR", "Хоёулаа"], height=34, corner_radius=8,
-            fg_color="#090B10", selected_color=self.BLUE, selected_hover_color="#2563EB",
+            srt_card, values=["Whisper AI", "Video OCR", "Хоёулаа"], height=32, corner_radius=8,
+            fg_color="#090B10", selected_color=self.SURFACE_HOVER, selected_hover_color="#2C354D",
             unselected_color="#090B10", unselected_hover_color=self.SURFACE,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=self._on_srt_method_changed,
         )
         self.srt_method_combo.set(self.settings.get("srt_method", "Whisper AI"))
-        self.srt_method_combo.grid(row=4, column=0, padx=14, pady=(0, 10), sticky="ew")
+        self.srt_method_combo.grid(row=3, column=0, padx=12, pady=(0, 8), sticky="ew")
 
         # Whisper sub-panel
-        self.whisper_frame = ctk.CTkFrame(srt_card, fg_color="#0D1018", corner_radius=10, border_width=1, border_color="#1D2230")
-        self.whisper_frame.grid(row=5, column=0, padx=14, pady=(0, 8), sticky="ew")
+        self.whisper_frame = ctk.CTkFrame(srt_card, fg_color="#0C1018", corner_radius=10, border_width=1, border_color="#1D2333")
+        self.whisper_frame.grid(row=4, column=0, padx=12, pady=(0, 8), sticky="ew")
         self.whisper_frame.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
-            self.whisper_frame, text="Whisper AI (Дуунаас SRT үүсгэх):", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#60A5FA",
+            self.whisper_frame, text="Whisper AI (Дуунаас SRT):", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_SUB,
         ).grid(row=0, column=0, padx=10, pady=(8, 4), sticky="w")
 
         saved_wm = self.settings.get("whisper_mode", "Япон дуу → Англи SRT")
         if saved_wm not in WHISPER_MODES:
             saved_wm = "Япон дуу → Англи SRT"
         self.whisper_mode_menu = ctk.CTkOptionMenu(
-            self.whisper_frame, values=list(WHISPER_MODES.keys()), height=32, corner_radius=7,
-            fg_color="#090B10", button_color=self.SURFACE, button_hover_color="#252B3B",
+            self.whisper_frame, values=list(WHISPER_MODES.keys()), height=30, corner_radius=7,
+            fg_color="#090B10", button_color=self.SURFACE, button_hover_color=self.SURFACE_HOVER,
             dropdown_fg_color=self.BG_CARD, dropdown_hover_color=self.SURFACE,
             font=ctk.CTkFont(family="Segoe UI", size=11),
             command=lambda _v: self.save_settings(),
@@ -731,8 +624,8 @@ class VideoDownloaderGUI(ctk.CTk):
         wm_row.grid_columnconfigure(1, weight=1)
 
         self.whisper_model_menu = ctk.CTkOptionMenu(
-            wm_row, values=["base", "small", "medium", "large-v3-turbo"], height=30, corner_radius=7,
-            fg_color="#090B10", button_color=self.SURFACE, button_hover_color="#252B3B",
+            wm_row, values=["base", "small", "medium", "large-v3-turbo"], height=28, corner_radius=7,
+            fg_color="#090B10", button_color=self.SURFACE, button_hover_color=self.SURFACE_HOVER,
             dropdown_fg_color=self.BG_CARD, dropdown_hover_color=self.SURFACE,
             font=ctk.CTkFont(family="Consolas", size=11),
             command=lambda _v: self.save_settings(),
@@ -741,8 +634,8 @@ class VideoDownloaderGUI(ctk.CTk):
         self.whisper_model_menu.grid(row=0, column=0, padx=(0, 4), sticky="ew")
 
         self.whisper_device_combo = ctk.CTkSegmentedButton(
-            wm_row, values=["auto", "cuda", "cpu"], height=30, corner_radius=7,
-            fg_color="#090B10", selected_color=self.SURFACE, selected_hover_color="#2A3144",
+            wm_row, values=["auto", "cuda", "cpu"], height=28, corner_radius=7,
+            fg_color="#090B10", selected_color=self.SURFACE_HOVER, selected_hover_color="#2C354D",
             unselected_color="#090B10", unselected_hover_color="#141824",
             font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
             command=lambda _v: self.save_settings(),
@@ -751,31 +644,31 @@ class VideoDownloaderGUI(ctk.CTk):
         self.whisper_device_combo.grid(row=0, column=1, padx=(4, 0), sticky="ew")
 
         # OCR sub-panel
-        self.ocr_frame = ctk.CTkFrame(srt_card, fg_color="#0D1018", corner_radius=10, border_width=1, border_color="#1D2230")
-        self.ocr_frame.grid(row=6, column=0, padx=14, pady=(0, 8), sticky="ew")
+        self.ocr_frame = ctk.CTkFrame(srt_card, fg_color="#0C1018", corner_radius=10, border_width=1, border_color="#1D2333")
+        self.ocr_frame.grid(row=5, column=0, padx=12, pady=(0, 8), sticky="ew")
         self.ocr_frame.grid_columnconfigure(0, weight=1)
         self.ocr_frame.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
-            self.ocr_frame, text="Video OCR (Шигтгэсэн хадмал унших):", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#FBBF24",
+            self.ocr_frame, text="Video OCR (Шигтгэсэн хадмал):", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_SUB,
         ).grid(row=0, column=0, columnspan=2, padx=10, pady=(8, 4), sticky="w")
 
         ctk.CTkLabel(
-            self.ocr_frame, text="Давтамж (FPS):", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_MUTED,
+            self.ocr_frame, text="FPS:", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10), text_color=self.TEXT_MUTED,
         ).grid(row=1, column=0, padx=(10, 4), sticky="w")
 
         ctk.CTkLabel(
-            self.ocr_frame, text="Доод бүс (%):", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_MUTED,
+            self.ocr_frame, text="Доод бүс:", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10), text_color=self.TEXT_MUTED,
         ).grid(row=1, column=1, padx=(4, 10), sticky="w")
 
         self.ocr_fps_combo = ctk.CTkSegmentedButton(
             self.ocr_frame, values=["1.5", "2.0", "3.0"], height=28, corner_radius=7,
-            fg_color="#090B10", selected_color=self.SURFACE, selected_hover_color="#2A3144",
+            fg_color="#090B10", selected_color=self.SURFACE_HOVER, selected_hover_color="#2C354D",
             unselected_color="#090B10", unselected_hover_color="#141824",
-            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
             command=lambda _v: self.save_settings(),
         )
         self.ocr_fps_combo.set(self.settings.get("ocr_fps", "2.0"))
@@ -783,9 +676,9 @@ class VideoDownloaderGUI(ctk.CTk):
 
         self.ocr_crop_combo = ctk.CTkSegmentedButton(
             self.ocr_frame, values=["20%", "24%", "30%"], height=28, corner_radius=7,
-            fg_color="#090B10", selected_color=self.SURFACE, selected_hover_color="#2A3144",
+            fg_color="#090B10", selected_color=self.SURFACE_HOVER, selected_hover_color="#2C354D",
             unselected_color="#090B10", unselected_hover_color="#141824",
-            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
             command=lambda _v: self.save_settings(),
         )
         saved_crop = self.settings.get("ocr_crop", "24%")
@@ -795,199 +688,468 @@ class VideoDownloaderGUI(ctk.CTk):
         # Auto Mongolian translation is permanently disabled during download (Video + EN/JA SRT only)
         self.translate_mn_var = ctk.BooleanVar(value=False)
 
-        # --- CARD 5: Optional Account Login ---
+        # --- CARD 4: Optional Account Login ---
         acc_card = ctk.CTkFrame(
             self.sidebar, corner_radius=14, fg_color=self.BG_CARD,
             border_width=1, border_color=self.BORDER,
         )
-        acc_card.grid(row=4, column=0, padx=12, pady=(6, 12), sticky="ew")
+        acc_card.grid(row=3, column=0, padx=10, pady=(6, 12), sticky="ew")
         acc_card.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
-            acc_card, text="АККАУНТ (ЗААВАЛ БИШ — 1080p PREMIUM)", anchor="w",
+            acc_card, text="АККАУНТ (ЗААВАЛ БИШ · 1080p)", anchor="w",
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
-        ).grid(row=0, column=0, padx=14, pady=(12, 6), sticky="w")
+        ).grid(row=0, column=0, padx=12, pady=(10, 6), sticky="w")
 
         self.hanime_login_btn = ctk.CTkButton(
-            acc_card, text="HANIME.TV НЭВТРЭХ", height=36, corner_radius=8,
-            command=self.start_hanime_login, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color=self.CRIMSON,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), text_color=self.TEXT_MAIN,
+            acc_card, text="HANIME.TV НЭВТРЭХ", height=34, corner_radius=8,
+            command=self.start_hanime_login, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MAIN,
         )
-        self.hanime_login_btn.grid(row=1, column=0, padx=14, pady=(0, 12), sticky="ew")
+        self.hanime_login_btn.grid(row=1, column=0, padx=12, pady=(0, 10), sticky="ew")
+
+        # --- CARD 5: System & 1-Click yt-dlp Auto-Updater ---
+        sys_card = ctk.CTkFrame(
+            self.sidebar, corner_radius=14, fg_color=self.BG_CARD,
+            border_width=1, border_color=self.BORDER,
+        )
+        sys_card.grid(row=4, column=0, padx=10, pady=(0, 12), sticky="ew")
+        sys_card.grid_columnconfigure(0, weight=1)
+
+        sys_hdr = ctk.CTkFrame(sys_card, fg_color="transparent")
+        sys_hdr.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
+        sys_hdr.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            sys_hdr, text="СИСТЕМ & ШИНЭЧЛЭЛ", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
+        ).grid(row=0, column=0, sticky="w")
+
+        self.ytdlp_ver_label = ctk.CTkLabel(
+            sys_hdr, text="yt-dlp: шалгаж байна...", anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"), text_color=self.TEXT_MUTED,
+        )
+        self.ytdlp_ver_label.grid(row=0, column=1, sticky="e")
+
+        self.ytdlp_update_btn = ctk.CTkButton(
+            sys_card, text="↻  yt-dlp шинэчлэх", height=32, corner_radius=8,
+            command=self.update_ytdlp_now, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MAIN,
+        )
+        self.ytdlp_update_btn.grid(row=1, column=0, padx=12, pady=(4, 10), sticky="ew")
 
     # ------------------------------------------------------------------
-    # Build Right Main Workspace
+    # Build Right Main Workspace (Sticky Command Bar + Error Banner + KPI + Queue/SRT/Log)
     # ------------------------------------------------------------------
     def _build_workspace(self):
-        self.main_frame = ctk.CTkFrame(self, corner_radius=0, fg_color="#06070A")
-        self.main_frame.grid(row=0, column=1, padx=22, pady=18, sticky="nsew")
+        self.main_frame = ctk.CTkFrame(self, corner_radius=0, fg_color=self.BG_ROOT)
+        self.main_frame.grid(row=0, column=1, padx=18, pady=14, sticky="nsew")
         self.main_frame.grid_columnconfigure(0, weight=1)
-        self.main_frame.grid_rowconfigure(3, weight=1)
+        self.main_frame.grid_rowconfigure(4, weight=1)
 
-        # Header Card
-        header = ctk.CTkFrame(
+        # ── ROW 0: Permanent Top Command Bar (Header + Smart URL + Chrome & Tools Strip) ──
+        cmd_card = ctk.CTkFrame(
             self.main_frame, corner_radius=16, fg_color=self.BG_PANEL,
             border_width=1, border_color=self.BORDER,
         )
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        header.grid_columnconfigure(0, weight=1)
+        cmd_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        cmd_card.grid_columnconfigure(0, weight=1)
 
-        h_left = ctk.CTkFrame(header, fg_color="transparent")
-        h_left.grid(row=0, column=0, padx=20, pady=14, sticky="w")
+        # Top row: Title + Status Badge + Concise Subtitle + Start/Stop CTA
+        top_hdr = ctk.CTkFrame(cmd_card, fg_color="transparent")
+        top_hdr.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 10))
+        top_hdr.grid_columnconfigure(0, weight=1)
+
+        h_left = ctk.CTkFrame(top_hdr, fg_color="transparent")
+        h_left.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+        h_left.grid_columnconfigure(0, weight=1)
 
         t_row = ctk.CTkFrame(h_left, fg_color="transparent")
-        t_row.pack(anchor="w")
+        t_row.grid(row=0, column=0, sticky="w")
 
         ctk.CTkLabel(
             t_row, text="ХЯНАХ САМБАР",
-            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"), text_color="white",
-        ).pack(side="left", padx=(0, 12))
+            font=ctk.CTkFont(family="Segoe UI", size=19, weight="bold"), text_color="white",
+        ).pack(side="left", padx=(0, 10))
 
         self.state_badge = ctk.CTkLabel(
             t_row, text="● БЭЛЭН", height=24, corner_radius=12,
-            fg_color="#12261E", text_color="#34D399", padx=10,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            fg_color="#10281F", text_color="#34D399", padx=10,
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
         )
         self.state_badge.pack(side="left")
 
         ctk.CTkLabel(
-            h_left, text="hanime.tv болон видео сайтуудаас MP4 татах + Whisper AI / Video OCR хадмал (.srt) гаргах систем",
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color=self.TEXT_MUTED,
-        ).pack(anchor="w", pady=(2, 0))
+            h_left,
+            text="MP4 таталт  ·  Whisper AI & Video OCR хадмал (.srt)",
+            anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_MUTED,
+        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
 
-        h_actions = ctk.CTkFrame(header, fg_color="transparent")
-        h_actions.grid(row=0, column=1, padx=20, pady=14, sticky="e")
+        h_actions = ctk.CTkFrame(top_hdr, fg_color="transparent")
+        h_actions.grid(row=0, column=1, sticky="e")
 
         self.cancel_button = ctk.CTkButton(
-            h_actions, text="ЗОГСООХ", height=42, width=115,
+            h_actions, text="ЗОГСООХ", height=40, width=102,
             command=self.cancel_task, state="disabled",
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            fg_color="#171A24", hover_color="#7F1D1D",
-            border_width=1, border_color="#333A4D", corner_radius=10,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            fg_color=self.SURFACE, hover_color="#5C1616",
+            border_width=1, border_color=self.BORDER_LIGHT, corner_radius=10,
+            text_color=self.TEXT_SUB,
         )
-        self.cancel_button.pack(side="left", padx=(0, 10))
+        self.cancel_button.pack(side="left", padx=(0, 8))
 
         self.start_button = ctk.CTkButton(
-            h_actions, text="▶  ЭХЛҮҮЛЭХ", height=44, width=185,
+            h_actions, text="▶  ЭХЛҮҮЛЭХ", height=40, width=168,
             command=self.start_pipeline,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            fg_color=self.CRIMSON, hover_color=self.CRIMSON_DARK, corner_radius=11,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            fg_color=self.CRIMSON, hover_color=self.CRIMSON_DARK, corner_radius=10,
+            text_color="white",
         )
         self.start_button.pack(side="left")
 
-        # 4 KPI Metric Cards
+        # Middle row: Full-width Smart URL Input + Paste + Verify
+        url_row = ctk.CTkFrame(cmd_card, fg_color="transparent")
+        url_row.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 8))
+        url_row.grid_columnconfigure(0, weight=1)
+
+        self.url_entry = ctk.CTkEntry(
+            url_row,
+            placeholder_text="Видео хаяг (URL), .m3u8, .mp4, Copy as cURL эсвэл локал видеоны зам оруулна уу...",
+            height=38, fg_color="#07090E", border_color=self.BORDER_LIGHT, corner_radius=10,
+            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="white",
+        )
+        self.url_entry.grid(row=0, column=0, padx=(0, 8), sticky="ew")
+        self.url_entry.bind("<Return>", lambda _e: self.verify_url())
+
+        ctk.CTkButton(
+            url_row, text="📋 Хуулж шалгах", width=116, height=38, corner_radius=9,
+            command=self.paste_url_and_verify, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MAIN,
+        ).grid(row=0, column=1, padx=(0, 6))
+
+        self.verify_button = ctk.CTkButton(
+            url_row, text="Шалгах", width=86, height=38, corner_radius=9,
+            command=self.verify_url, fg_color=self.SURFACE_HOVER, hover_color="#2B344D",
+            border_width=1, border_color="#3A4664",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), text_color="white",
+        )
+        self.verify_button.grid(row=0, column=2)
+
+        # Collapsible Advanced Row (Referer & Custom Filename — clean by default, expands on click)
+        self.advanced_row = ctk.CTkFrame(cmd_card, fg_color="transparent")
+        self.advanced_row.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 8))
+        self.advanced_row.grid_columnconfigure(0, weight=1)
+        self.advanced_row.grid_columnconfigure(1, weight=1)
+
+        self.referer_entry = ctk.CTkEntry(
+            self.advanced_row, placeholder_text="Referer (заавал биш — жнь: https://site.com/)", height=30,
+            fg_color="#07090E", border_color=self.BORDER, corner_radius=8,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
+        )
+        self.referer_entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
+
+        self.custom_name_entry = ctk.CTkEntry(
+            self.advanced_row, placeholder_text="Файлын тусгай нэр (заавал биш)", height=30,
+            fg_color="#07090E", border_color=self.BORDER, corner_radius=8,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
+        )
+        self.custom_name_entry.grid(row=0, column=1, padx=(6, 0), sticky="ew")
+        self.advanced_row.grid_remove()
+
+        # Unified Action Toolbar Strip (Neutral surfaces, zero color chaos, zero clipped buttons!)
+        tools_bar = ctk.CTkFrame(cmd_card, fg_color="#090C12", corner_radius=10, border_width=1, border_color="#1A2030")
+        tools_bar.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 12))
+        tools_bar.grid_columnconfigure(1, weight=1)
+
+        # Left side: Chrome session controls
+        chrome_grp = ctk.CTkFrame(tools_bar, fg_color="transparent")
+        chrome_grp.grid(row=0, column=0, padx=(10, 6), pady=6, sticky="w")
+
+        self.chrome_status_label = ctk.CTkLabel(
+            chrome_grp, text="○ Chrome", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
+        )
+        self.chrome_status_label.pack(side="left", padx=(0, 8))
+
+        self.browser_capture_btn = ctk.CTkButton(
+            chrome_grp, text="🌐 Нээх", width=96, height=28, corner_radius=7,
+            command=self.open_chrome_login, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MAIN,
+        )
+        self.browser_capture_btn.pack(side="left", padx=(0, 5))
+
+        self.chrome_grab_btn = ctk.CTkButton(
+            chrome_grp, text="📥 Табаас", width=82, height=28, corner_radius=7,
+            command=self.grab_chrome_tab_and_verify, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT, state="disabled",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#34D399",
+        )
+        self.chrome_grab_btn.pack(side="left", padx=(0, 5))
+
+        self.chrome_close_btn = ctk.CTkButton(
+            chrome_grp, text="Хаах", width=54, height=28, corner_radius=7,
+            command=self.close_chrome_login, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT, state="disabled",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_SUB,
+        )
+        self.chrome_close_btn.pack(side="left", padx=(0, 5))
+
+        self.chrome_clear_btn = ctk.CTkButton(
+            chrome_grp, text="✕", width=28, height=28, corner_radius=7,
+            command=self.clear_chrome_session, fg_color="transparent", hover_color="#2A1418",
+            border_width=1, border_color="#312028",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color="#FCA5A5",
+        )
+        self.chrome_clear_btn.pack(side="left")
+
+        # Right side: Batch, Local, Translate, Extension, Advanced, Help
+        right_grp = ctk.CTkFrame(tools_bar, fg_color="transparent")
+        right_grp.grid(row=0, column=2, padx=(6, 10), pady=6, sticky="e")
+
+        self.series_btn = ctk.CTkButton(
+            right_grp, text="📚 Цуврал", width=88, height=28, corner_radius=7,
+            command=self.open_series_downloader, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MAIN,
+        )
+        self.series_btn.pack(side="left", padx=(0, 5))
+
+        self.pick_local_video_btn = ctk.CTkButton(
+            right_grp, text="🎬 Локал", width=78, height=28, corner_radius=7,
+            command=self.pick_local_video, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_SUB,
+        )
+        self.pick_local_video_btn.pack(side="left", padx=(0, 5))
+
+        self.translate_existing_srt_btn = ctk.CTkButton(
+            right_grp, text="🌍 Орчуулах", width=92, height=28, corner_radius=7,
+            command=self.translate_existing_srt, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_SUB,
+        )
+        self.translate_existing_srt_btn.pack(side="left", padx=(0, 5))
+
+        self.ext_setup_btn = ctk.CTkButton(
+            right_grp, text="🧩 Ext", width=62, height=28, corner_radius=7,
+            command=self.show_extension_setup, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
+        )
+        self.ext_setup_btn.pack(side="left", padx=(0, 5))
+
+        self.adv_toggle_btn = ctk.CTkButton(
+            right_grp, text="⚙ Нэмэлт", width=76, height=28, corner_radius=7,
+            command=self._toggle_advanced_row, fg_color="transparent", hover_color=self.SURFACE,
+            border_width=1, border_color=self.BORDER,
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
+        )
+        self.adv_toggle_btn.pack(side="left", padx=(0, 5))
+
+        ctk.CTkButton(
+            right_grp, text="?", width=28, height=28, corner_radius=7,
+            command=self.show_stream_guide, fg_color="transparent", hover_color=self.SURFACE,
+            border_width=1, border_color=self.BORDER,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MUTED,
+        ).pack(side="left")
+
+        # ── ROW 1: Actionable Error Banner (Hidden until an error occurs!) ──
+        self.error_banner = ctk.CTkFrame(
+            self.main_frame, corner_radius=12, fg_color="#1D1014",
+            border_width=1, border_color="#5C2029",
+        )
+        self.error_banner.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        self.error_banner.grid_columnconfigure(0, weight=1)
+
+        err_text_col = ctk.CTkFrame(self.error_banner, fg_color="transparent")
+        err_text_col.grid(row=0, column=0, sticky="ew", padx=(14, 10), pady=10)
+        err_text_col.grid_columnconfigure(0, weight=1)
+
+        self.err_title_lbl = ctk.CTkLabel(
+            err_text_col, text="", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), text_color="#FCA5A5",
+        )
+        self.err_title_lbl.grid(row=0, column=0, sticky="w")
+
+        self.err_detail_lbl = ctk.CTkLabel(
+            err_text_col, text="", anchor="w", justify="left", wraplength=540,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color="#E2B8BE",
+        )
+        self.err_detail_lbl.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+
+        err_btns = ctk.CTkFrame(self.error_banner, fg_color="transparent")
+        err_btns.grid(row=0, column=1, sticky="e", padx=(0, 12), pady=10)
+
+        self.err_refresh_btn = ctk.CTkButton(
+            err_btns, text="↻ Шинэчилж татах", width=136, height=30, corner_radius=8,
+            command=self._retry_after_refresh, fg_color=self.CRIMSON, hover_color=self.CRIMSON_DARK,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="white",
+        )
+        self.err_refresh_btn.pack(side="left", padx=(0, 6))
+
+        self.err_retry_btn = ctk.CTkButton(
+            err_btns, text="↻ Дахин", width=76, height=30, corner_radius=8,
+            command=self._retry_direct, fg_color="#2B171C", hover_color="#3E2027",
+            border_width=1, border_color="#6E2C36",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#FECACA",
+        )
+        self.err_retry_btn.pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            err_btns, text="✕", width=28, height=30, corner_radius=8,
+            command=self._hide_error_banner, fg_color="transparent", hover_color="#2E181D",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#FCA5A5",
+        ).pack(side="left")
+
+        self.error_banner.grid_remove()
+
+        # ── ROW 2: 4 Studio KPI Metric Cards ──
         metrics = ctk.CTkFrame(self.main_frame, fg_color="transparent")
-        metrics.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        metrics.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         for i in range(4):
             metrics.grid_columnconfigure(i, weight=1, uniform="m")
 
         def make_card(col: int, title: str, init_val: str, color: str):
             c = ctk.CTkFrame(
-                metrics, corner_radius=14, fg_color=self.BG_PANEL,
+                metrics, corner_radius=13, fg_color=self.BG_PANEL,
                 border_width=1, border_color=self.BORDER,
             )
             c.grid(row=0, column=col, padx=(0 if col == 0 else 8, 0), sticky="ew")
             ctk.CTkLabel(
                 c, text=title, anchor="w",
-                font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
-            ).pack(anchor="w", padx=16, pady=(10, 2))
+                font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"), text_color=self.TEXT_MUTED,
+            ).pack(anchor="w", padx=14, pady=(9, 2))
             v = ctk.CTkLabel(
                 c, text=init_val, anchor="w",
-                font=ctk.CTkFont(family="Consolas", size=18, weight="bold"), text_color=color,
+                font=ctk.CTkFont(family="Consolas", size=16, weight="bold"), text_color=color,
             )
-            v.pack(anchor="w", padx=16, pady=(0, 10))
+            v.pack(anchor="w", padx=14, pady=(0, 9))
             return v
 
         self.metric_stage = make_card(0, "ОДООГИЙН ҮЕ ШАТ", "Бэлэн", "#F8FAFC")
         self.metric_progress = make_card(1, "ЯВЦ / СЕГМЕНТ", "0 / 0", "#60A5FA")
         self.metric_size_cues = make_card(2, "ХЭМЖЭЭ / SRT МӨР", "0.0 MB", "#34D399")
-        self.metric_speed = make_card(3, "ХУРД / ХУГАЦАА", "0.00 MB/s", "#FBBF24")
+        self.metric_speed = make_card(3, "ХУРД & ҮЛДСЭН (ETA)", "0.00 MB/s", "#FBBF24")
 
-        # Progress Card
+        # ── ROW 3: Zero-Overflow Progress Card + Mini Live Speed Sparkline ──
         prog_card = ctk.CTkFrame(
             self.main_frame, corner_radius=14, fg_color=self.BG_PANEL,
             border_width=1, border_color=self.BORDER,
         )
-        prog_card.grid(row=2, column=0, sticky="ew", pady=(0, 12))
+        prog_card.grid(row=3, column=0, sticky="ew", pady=(0, 10))
         prog_card.grid_columnconfigure(0, weight=1)
 
         p_top = ctk.CTkFrame(prog_card, fg_color="transparent")
-        p_top.grid(row=0, column=0, sticky="ew", padx=18, pady=(12, 6))
+        p_top.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 6))
         p_top.grid_columnconfigure(0, weight=1)
+        p_top.grid_columnconfigure(1, weight=0)
+        p_top.grid_columnconfigure(2, weight=0)
 
         self.stats_label = ctk.CTkLabel(
-            p_top, text="Бэлэн — hanime.tv эсвэл видео линк оруулаад 'Шалгах' / 'ЭХЛҮҮЛЭХ' дарна уу", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), text_color="#CBD5E1",
+            p_top, text="Бэлэн — видео линк хуулж оруулаад 'Шалгах' эсвэл '▶ ЭХЛҮҮЛЭХ' дарна уу",
+            anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), text_color=self.TEXT_SUB,
         )
-        self.stats_label.grid(row=0, column=0, sticky="w")
+        self.stats_label.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+
+        self.sparkline_canvas = tk.Canvas(
+            p_top, width=108, height=22, bg=self.BG_PANEL, highlightthickness=0, bd=0,
+        )
+        self.sparkline_canvas.grid(row=0, column=1, sticky="e", padx=(0, 10))
 
         self.percent_label = ctk.CTkLabel(
-            p_top, text="0.0%",
-            font=ctk.CTkFont(family="Consolas", size=18, weight="bold"), text_color=self.CRIMSON,
+            p_top, text="0.0%", width=64, anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=17, weight="bold"), text_color=self.CRIMSON,
         )
-        self.percent_label.grid(row=0, column=1, sticky="e")
+        self.percent_label.grid(row=0, column=2, sticky="e")
 
         self.progress_bar = ctk.CTkProgressBar(
-            prog_card, progress_color=self.CRIMSON, fg_color="#181C26", height=12, corner_radius=6,
+            prog_card, progress_color=self.CRIMSON, fg_color="#171C2A", height=10, corner_radius=5,
         )
-        self.progress_bar.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 14))
+        self.progress_bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 12))
         self.progress_bar.set(0)
 
-        # Bottom Console + SRT Preview Card
+        # ── ROW 4: Main Content Workspace — Queue (Default) + SRT Preview + Collapsible Log ──
         bottom_card = ctk.CTkFrame(
             self.main_frame, corner_radius=16, fg_color=self.BG_PANEL,
             border_width=1, border_color=self.BORDER,
         )
-        bottom_card.grid(row=3, column=0, sticky="nsew")
+        bottom_card.grid(row=4, column=0, sticky="nsew")
         bottom_card.grid_columnconfigure(0, weight=1)
         bottom_card.grid_rowconfigure(1, weight=1)
 
         bar = ctk.CTkFrame(bottom_card, fg_color="transparent")
-        bar.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 6))
+        bar.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 8))
         bar.grid_columnconfigure(1, weight=1)
 
         self.view_tab_switch = ctk.CTkSegmentedButton(
-            bar, values=["Ажиллагааны Лог", "SRT Урьдчилан харах"], height=30, corner_radius=8,
-            fg_color="#090B10", selected_color=self.SURFACE, selected_hover_color="#2A3144",
-            unselected_color="#090B10", unselected_hover_color="#141824",
+            bar, values=["Дараалал", "SRT Харах", "Ажиллагааны Лог"], height=30, corner_radius=8,
+            fg_color="#07090E", selected_color=self.SURFACE_HOVER, selected_hover_color="#2A334A",
+            unselected_color="#07090E", unselected_hover_color="#121622",
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=self._switch_console_tab,
         )
-        self.view_tab_switch.set("Ажиллагааны Лог")
+        self.view_tab_switch.set("Дараалал")
         self.view_tab_switch.grid(row=0, column=0, sticky="w")
+
+        self.log_alert_badge = ctk.CTkLabel(
+            bar, text="", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.RED_SOFT,
+        )
+        self.log_alert_badge.grid(row=0, column=1, sticky="w", padx=(10, 0))
 
         btns = ctk.CTkFrame(bar, fg_color="transparent")
         btns.grid(row=0, column=2, sticky="e")
 
         ctk.CTkButton(
-            btns, text="📂 Хавтас нээх", width=116, height=28, corner_radius=7,
-            command=self.open_output_folder, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color=self.CRIMSON,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-        ).pack(side="left", padx=(0, 8))
+            btns, text="📂 Хавтас нээх", width=112, height=28, corner_radius=7,
+            command=self.open_output_folder, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=self.TEXT_MAIN,
+        ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
-            btns, text="📋 Хуулах", width=88, height=28, corner_radius=7,
-            command=self.copy_active_view, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color="#2E364A",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-        ).pack(side="left", padx=(0, 8))
+            btns, text="📋 Хуулах", width=84, height=28, corner_radius=7,
+            command=self.copy_active_view, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SUB,
+        ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
-            btns, text="Цэвэрлэх", width=84, height=28, corner_radius=7,
-            command=self.clear_active_view, fg_color=self.SURFACE, hover_color="#252B3B",
-            border_width=1, border_color="#2E364A",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            btns, text="Цэвэрлэх", width=78, height=28, corner_radius=7,
+            command=self.clear_active_view, fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_MUTED,
         ).pack(side="left")
 
-        # Console textbox
+        # TAB 1 (Default): Visual Queue & Quick-Start Workspace
+        self.queue_scroll = ctk.CTkScrollableFrame(
+            bottom_card, fg_color="#07090E", corner_radius=12,
+            border_width=1, border_color="#161C29",
+            scrollbar_button_color="#1E2434", scrollbar_button_hover_color="#2D364D",
+        )
+        self.queue_scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        self.queue_scroll.grid_columnconfigure(0, weight=1)
+
+        # TAB 2: SRT Preview textbox
+        self.srt_text = ctk.CTkTextbox(
+            bottom_card, font=ctk.CTkFont(family="Consolas", size=12),
+            fg_color="#07090E", border_width=1, border_color="#161C29",
+            text_color="#E2E8F0", corner_radius=12,
+        )
+        self.srt_text.insert("0.0", "SRT үүсгэх үед хадмалын мөрүүд энд шууд харагдана...\n")
+        self.srt_text.configure(state="disabled")
+
+        # TAB 3: Developer Console Log (Hidden by default — clean primary workspace!)
         self.log_text = ctk.CTkTextbox(
             bottom_card, font=ctk.CTkFont(family="Consolas", size=12),
-            fg_color="#050609", border_width=1, border_color="#141822",
+            fg_color="#07090E", border_width=1, border_color="#161C29",
             text_color="#CBD5E1", corner_radius=12,
         )
-        self.log_text.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
         try:
             tb = self.log_text._textbox
             tb.tag_config("ts", foreground="#475569")
@@ -999,26 +1161,480 @@ class VideoDownloaderGUI(ctk.CTk):
         except Exception:
             pass
 
-        # SRT Preview textbox (shares same grid cell, hidden initially)
-        self.srt_text = ctk.CTkTextbox(
-            bottom_card, font=ctk.CTkFont(family="Consolas", size=12),
-            fg_color="#050609", border_width=1, border_color="#141822",
-            text_color="#E2E8F0", corner_radius=12,
-        )
-        self.srt_text.insert("0.0", "SRT үүсгэх үед хадмалын мөрүүд энд шууд харагдана...\n")
-        self.srt_text.configure(state="disabled")
-
         self.log_text.insert(
             "0.0",
-            f"─── MYTOON Video Studio v1.0 ───\n"
+            f"─── MYTOON Video Studio v2.0 ───\n"
             f"Төхөөрөмж: {self.hw_label} | FFmpeg: {'OK' if core.find_executable('ffmpeg') else 'Олдсонгүй'}\n"
-            f"hanime.tv линк эсвэл локал видео сонгоод эхлүүлнэ үү.\n\n",
+            f"Дээд талбарт линк оруулж эсвэл локал видео сонгоод эхлүүлнэ үү.\n\n",
         )
         self.log_text.configure(state="disabled")
 
+        self._render_queue_view()
+        self._draw_sparkline()
+
     # ------------------------------------------------------------------
-    # UI Helpers
+    # UI Helpers, Error Diagnosis, Live Sparkline & Visual Queue
     # ------------------------------------------------------------------
+    def _toggle_advanced_row(self):
+        self._advanced_open = not self._advanced_open
+        if self._advanced_open:
+            self.advanced_row.grid()
+            self.adv_toggle_btn.configure(fg_color=self.SURFACE, text_color=self.TEXT_MAIN)
+        else:
+            self.advanced_row.grid_remove()
+            self.adv_toggle_btn.configure(fg_color="transparent", text_color=self.TEXT_MUTED)
+
+    def _classify_error(self, raw_err: str) -> dict:
+        msg = str(raw_err or "Тодорхойгүй алдаа").strip()
+        low = msg.lower()
+        age_sec = (time.time() - self._verified_at) if self._verified_at > 0 else 0.0
+        stale_note = ""
+        if age_sec >= 900:
+            mins = int(age_sec // 60)
+            stale_note = f" (Линк {mins} минутын өмнө шалгагдсан тул хугацаа нь дууссан байх магадлалтай.)"
+
+        if any(k in low for k in ("getaddrinfo", "errno 11001", "name or service not known", "nodename", "dns алдаа")):
+            return {
+                "category": "dns",
+                "title": "DNS / Хаяг олдсонгүй",
+                "summary": "Таталт зогслоо — серверийн хаяг олдсонгүй (DNS / хугацаа дууссан линк)",
+                "detail": msg + stale_note,
+                "recommend_refresh": True,
+            }
+        if any(k in low for k in ("403", "410", "401", "expired", "хугацаа дууссан", "хандалт хаагдсан")):
+            return {
+                "category": "expired",
+                "title": "Линкийн хугацаа дууссан эсвэл хандалт хаагдсан",
+                "summary": "Таталт зогслоо — линкийг шинэчлэх шаардлагатай",
+                "detail": msg + stale_note,
+                "recommend_refresh": True,
+            }
+        if any(k in low for k in ("429", "502", "503", "504", "ачаалалтай")):
+            return {
+                "category": "ratelimit",
+                "title": "Сервер ачаалалтай байна",
+                "summary": "Сервер түр ачаалалтай — урсгалыг бууруулж дахин оролдоно уу",
+                "detail": msg,
+                "recommend_refresh": False,
+            }
+        if any(k in low for k in ("cloudflare", "нэвтрэлт", "баталгаажуулалт")):
+            return {
+                "category": "auth",
+                "title": "Вэб нэвтрэлт / баталгаажуулалт шаардлагатай",
+                "summary": "Chrome-оор нэвтэрсний дараа дахин шалгана уу",
+                "detail": msg,
+                "recommend_refresh": True,
+            }
+        if any(k in low for k in ("timed out", "timeout", "connecterror", "connection reset", "тасарлаа")):
+            return {
+                "category": "network",
+                "title": "Сүлжээний холболт тасарлаа",
+                "summary": "Интернэт холболт тасарсан — Resume-ээр үргэлжлүүлж болно",
+                "detail": msg,
+                "recommend_refresh": age_sec >= 900,
+            }
+        return {
+            "category": "generic",
+            "title": "Үйлдэл амжилтгүй боллоо",
+            "summary": msg[:88] + ("..." if len(msg) > 88 else ""),
+            "detail": msg,
+            "recommend_refresh": bool(self.verified_info and not self.local_video_path),
+        }
+
+    def _show_error_banner(self, raw_err: str, allow_refresh: bool = True):
+        diag = self._classify_error(raw_err)
+        self._last_error_context = diag
+
+        def _upd():
+            self.err_title_lbl.configure(text=f"⚠  {diag['title']}")
+            detail_txt = diag["detail"]
+            if len(detail_txt) > 260:
+                detail_txt = detail_txt[:257] + "..."
+            self.err_detail_lbl.configure(text=detail_txt)
+            if allow_refresh and diag.get("recommend_refresh") and not self.local_video_path:
+                self.err_refresh_btn.pack(side="left", padx=(0, 6))
+            else:
+                self.err_refresh_btn.pack_forget()
+            self.error_banner.grid()
+            self.metric_stage.configure(text="Алдаа гарлаа", text_color=self.RED_SOFT)
+            self.stats_label.configure(text=diag["summary"], text_color=self.RED_SOFT)
+
+        self.after(0, _upd)
+
+    def _hide_error_banner(self):
+        self._last_error_context = None
+
+        def _upd():
+            try:
+                self.error_banner.grid_remove()
+                self.stats_label.configure(text_color=self.TEXT_SUB)
+            except Exception:
+                pass
+
+        self.after(0, _upd)
+
+    def _retry_after_refresh(self):
+        if self.working:
+            return
+        self._hide_error_banner()
+        self.verified_info = None
+        self._verified_at = 0.0
+        self.log("🔄 Хуучин линкийг цэвэрлэж, шинээр шалгаад дахин татаж эхэллээ...")
+        self.start_pipeline(force_refresh=True)
+
+    def _retry_direct(self):
+        if self.working:
+            return
+        self._hide_error_banner()
+        self.start_pipeline()
+
+    # ------------------------------------------------------------------
+    # 1-Click yt-dlp Auto-Updater & Post-Download Notifications / Power Actions
+    # ------------------------------------------------------------------
+    def _check_ytdlp_update_bg(self):
+        def worker():
+            try:
+                cur_ver, _ = core.get_ytdlp_version()
+                self.after(0, lambda v=cur_ver: self.ytdlp_ver_label.configure(
+                    text=f"yt-dlp: {v}" if v else "yt-dlp: олдсонгүй",
+                    text_color="#34D399" if v else self.AMBER,
+                ))
+                latest = core.check_ytdlp_latest_version(timeout=6.0)
+                if latest and (not cur_ver or cur_ver.strip() != latest.strip()):
+                    self.after(0, lambda lv=latest: (
+                        self.ytdlp_update_btn.configure(
+                            text=f"↻  yt-dlp шинэчлэх ({lv})",
+                            border_color=self.AMBER,
+                            text_color="#FBBF24",
+                        ),
+                    ))
+                    self.log(f"🆕 yt-dlp шинэ хувилбар гарсан байна: {cur_ver or 'байхгүй'} → {latest} (зүүн доод хэсгээс 1 дарж шинэчилнэ үү).")
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_ytdlp_now(self):
+        if self.working:
+            messagebox.showinfo("Анхаар", "Одоогийн таталт дууссаны дараа yt-dlp шинэчилнэ үү.")
+            return
+        self._hide_error_banner()
+        self._set_busy(True)
+        self.set_state("checking")
+        self.after(0, lambda: (
+            self.ytdlp_update_btn.configure(state="disabled", text="Шинэчилж байна..."),
+            self.metric_stage.configure(text="yt-dlp шинэчлэл"),
+        ))
+
+        def worker():
+            try:
+                res = core.update_ytdlp_binary(
+                    progress_cb=lambda p, m: self.set_progress(p, m),
+                    log_cb=self.log,
+                )
+                new_v = res.get("new_version") or ""
+                self.after(0, lambda v=new_v: (
+                    self.ytdlp_ver_label.configure(text=f"yt-dlp: {v}", text_color="#34D399"),
+                    self.ytdlp_update_btn.configure(
+                        text="↻  yt-dlp шинэчлэх",
+                        border_color=self.BORDER_LIGHT,
+                        text_color=self.TEXT_MAIN,
+                        state="normal",
+                    ),
+                    self.metric_stage.configure(text="Бэлэн", text_color="#34D399"),
+                ))
+                self.set_state("done")
+                if self.notify_complete_var.get():
+                    core.send_windows_notification(
+                        "MYTOON Video Studio — yt-dlp",
+                        f"yt-dlp {new_v} бэлэн боллоо.",
+                        icon_path=resource_path("logo.ico"),
+                    )
+            except Exception as e:
+                self.log(f"❌ yt-dlp шинэчлэхэд алдаа гарлаа: {e}")
+                self._show_error_banner(f"yt-dlp шинэчлэхэд алдаа гарлаа: {e}", allow_refresh=False)
+                self.set_state("error")
+                self.after(0, lambda: self.ytdlp_update_btn.configure(
+                    text="↻  yt-dlp шинэчлэх", state="normal"
+                ))
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_task_finished(self, *, title: str, summary: str, out_dir: Optional[str], is_error: bool = False):
+        if self.notify_complete_var.get():
+            core.send_windows_notification(
+                title,
+                summary,
+                icon_path=resource_path("logo.ico"),
+            )
+        if is_error:
+            return
+        action = self.post_action_menu.get() if hasattr(self, "post_action_menu") else "Юу ч хийхгүй"
+        if action == "Хавтас нээх" and out_dir and os.path.isdir(out_dir):
+            self.after(200, lambda d=out_dir: os.startfile(d) if os.path.isdir(d) else None)
+        elif action == "Компьютер унтуулах (Sleep)":
+            self.after(250, lambda: self._show_power_countdown("sleep"))
+        elif action == "Компьютер унтраах (Shutdown)":
+            self.after(250, lambda: self._show_power_countdown("shutdown"))
+
+    def _show_power_countdown(self, mode: str, seconds: int = 30):
+        if self._closing:
+            return
+        is_shutdown = mode == "shutdown"
+        action_mn = "унтраах" if is_shutdown else "унтуулах (Sleep)"
+        win = ctk.CTkToplevel(self)
+        win.title("Автомат үйлдэл — MYTOON Studio")
+        win.geometry("440x210")
+        win.resizable(False, False)
+        win.configure(fg_color=self.BG_PANEL)
+        try:
+            win.attributes("-topmost", True)
+            win.lift()
+            win.focus_force()
+        except Exception:
+            pass
+
+        cancelled = {"flag": False}
+        rem = {"sec": max(5, int(seconds))}
+
+        ctk.CTkLabel(
+            win,
+            text=f"⏱  Таталт дууслаа — Компьютерийг {action_mn}",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color="white",
+        ).pack(padx=20, pady=(20, 6))
+
+        lbl_count = ctk.CTkLabel(
+            win,
+            text=f"{rem['sec']} секундийн дараа автоматаар гүйцэтгэнэ...",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=self.AMBER,
+        )
+        lbl_count.pack(padx=20, pady=(0, 12))
+
+        pbar = ctk.CTkProgressBar(win, progress_color=self.CRIMSON, fg_color="#171C2A", height=10, corner_radius=5)
+        pbar.pack(fill="x", padx=24, pady=(0, 18))
+        pbar.set(1.0)
+
+        def _cancel():
+            cancelled["flag"] = True
+            try:
+                self.post_action_menu.set("Юу ч хийхгүй")
+                self.save_settings()
+            except Exception:
+                pass
+            self.log(f"⚠️ Компьютерийг {action_mn} үйлдлийг цуцаллаа.")
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        def _run_now():
+            cancelled["flag"] = True
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self.log(f"⚡ Автомат үйлдэл гүйцэтгэж байна: {action_mn}")
+            core.execute_power_action(mode)
+
+        btn_row = ctk.CTkFrame(win, fg_color="transparent")
+        btn_row.pack(pady=(0, 16))
+
+        ctk.CTkButton(
+            btn_row, text="✕  Цуцлах", width=140, height=36, corner_radius=9,
+            fg_color=self.CRIMSON, hover_color=self.CRIMSON_DARK,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=_cancel,
+        ).pack(side="left", padx=(0, 10))
+
+        ctk.CTkButton(
+            btn_row, text="Одоо гүйцэтгэх", width=140, height=36, corner_radius=9,
+            fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            border_width=1, border_color=self.BORDER_LIGHT,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=_run_now,
+        ).pack(side="left")
+
+        win.protocol("WM_DELETE_WINDOW", _cancel)
+
+        def _tick():
+            if cancelled["flag"] or not win.winfo_exists():
+                return
+            rem["sec"] -= 1
+            if rem["sec"] <= 0:
+                _run_now()
+                return
+            lbl_count.configure(text=f"{rem['sec']} секундийн дараа автоматаар гүйцэтгэнэ...")
+            pbar.set(max(0.0, rem["sec"] / float(max(1, seconds))))
+            win.after(1000, _tick)
+
+        win.after(1000, _tick)
+
+    def _push_speed_sample(self, mbps: float):
+        self._speed_history.append(max(0.0, float(mbps)))
+        if len(self._speed_history) > 26:
+            self._speed_history = self._speed_history[-26:]
+        self.after(0, self._draw_sparkline)
+
+    def _draw_sparkline(self):
+        try:
+            c = self.sparkline_canvas
+            c.delete("all")
+            w = int(c.cget("width"))
+            h = int(c.cget("height"))
+            # Subtle baseline
+            c.create_line(2, h - 2, w - 2, h - 2, fill="#1E2538", width=1)
+            pts = self._speed_history
+            if not pts or max(pts) <= 0.001:
+                return
+            peak = max(max(pts), 0.5)
+            n = len(pts)
+            bar_w = max(2, (w - 4) // 26)
+            gap = 1
+            for i, val in enumerate(pts):
+                x0 = 2 + i * (bar_w + gap)
+                if x0 + bar_w > w - 2:
+                    break
+                bh = max(2, int((val / peak) * (h - 5)))
+                color = "#E61919" if i == n - 1 else "#3B4A6B"
+                c.create_rectangle(x0, h - 2 - bh, x0 + bar_w, h - 2, fill=color, outline="")
+        except Exception:
+            pass
+
+    def _queue_set_items(self, items: list[dict]):
+        self._queue_items = list(items)
+        self.after(0, self._render_queue_view)
+
+    def _queue_update_item(self, item_id: str, **updates):
+        for it in self._queue_items:
+            if it.get("id") == item_id:
+                it.update(updates)
+                break
+        self.after(0, self._render_queue_view)
+
+    def _render_queue_view(self):
+        try:
+            for child in self.queue_scroll.winfo_children():
+                child.destroy()
+        except Exception:
+            return
+
+        if not self._queue_items:
+            # Clean Studio Quick-Start Empty State
+            wrap = ctk.CTkFrame(self.queue_scroll, fg_color="transparent")
+            wrap.grid(row=0, column=0, padx=22, pady=24, sticky="ew")
+            wrap.grid_columnconfigure(0, weight=1)
+
+            ctk.CTkLabel(
+                wrap, text="Таталтын дараалал хоосон байна", anchor="w",
+                font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"), text_color=self.TEXT_MAIN,
+            ).grid(row=0, column=0, sticky="w", pady=(0, 4))
+
+            ctk.CTkLabel(
+                wrap,
+                text="Ганц анги эсвэл бүтэн цуврал эхлүүлэхэд анги бүрийн явц, статус, хадгалсан файлууд энд цэгцтэй харагдана.",
+                anchor="w", justify="left", wraplength=640,
+                font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_MUTED,
+            ).grid(row=1, column=0, sticky="w", pady=(0, 16))
+
+            steps = ctk.CTkFrame(wrap, fg_color="transparent")
+            steps.grid(row=2, column=0, sticky="ew")
+            for idx, (num, title, desc) in enumerate((
+                ("1", "Линк оруулах эсвэл Локал сонгох", "Дээд талбарт URL / .m3u8 / cURL хуулж 'Шалгах' дарна, эсвэл Chrome-оос '📥 Табаас' авна."),
+                ("2", "Чанар ба SRT тохируулах", "Зүүн хэсгээс 1080p/720p, Видео+SRT горим болон Whisper AI / Video OCR сонгоно."),
+                ("3", "Эхлүүлэх эсвэл Цувралаар татах", "'▶ ЭХЛҮҮЛЭХ' дарж ганц анги, эсвэл '📚 Цуврал' дарж бүх ангийг дарааллаар нь татна."),
+            )):
+                steps.grid_columnconfigure(idx, weight=1, uniform="qs")
+                sc = ctk.CTkFrame(
+                    steps, corner_radius=12, fg_color=self.BG_CARD,
+                    border_width=1, border_color=self.BORDER,
+                )
+                sc.grid(row=0, column=idx, padx=(0 if idx == 0 else 8, 0), sticky="nsew")
+                ctk.CTkLabel(
+                    sc, text=f"АЛХАМ {num}", anchor="w",
+                    font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"), text_color=self.CRIMSON,
+                ).pack(anchor="w", padx=12, pady=(10, 2))
+                ctk.CTkLabel(
+                    sc, text=title, anchor="w", justify="left", wraplength=245,
+                    font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), text_color=self.TEXT_MAIN,
+                ).pack(anchor="w", padx=12, pady=(0, 4))
+                ctk.CTkLabel(
+                    sc, text=desc, anchor="w", justify="left", wraplength=245,
+                    font=ctk.CTkFont(family="Segoe UI", size=10), text_color=self.TEXT_MUTED,
+                ).pack(anchor="w", padx=12, pady=(0, 12))
+
+            ff_ok = "OK" if core.find_executable("ffmpeg") else "Олдсонгүй"
+            ctk.CTkLabel(
+                wrap,
+                text=f"Системийн төлөв:  {self.hw_label}   ·   FFmpeg: {ff_ok}   ·   Extension Bridge: 127.0.0.1:17891",
+                anchor="w", font=ctk.CTkFont(family="Consolas", size=10), text_color="#64748B",
+            ).grid(row=3, column=0, sticky="w", pady=(16, 0))
+            return
+
+        status_palette = {
+            "pending": ("Хүлээж байна", "#171C2A", "#94A3B8"),
+            "running": ("Ажиллаж байна", "#2D1216", "#FB7185"),
+            "done": ("Дууслаа ✓", "#0F291F", "#34D399"),
+            "skipped": ("Бэлэн ✓", "#13233A", "#60A5FA"),
+            "error": ("Алдаа ✕", "#2E1216", "#F87171"),
+            "cancelled": ("Зогссон", "#2B210E", "#FBBF24"),
+        }
+
+        for row_idx, item in enumerate(self._queue_items):
+            st = item.get("status", "pending")
+            st_lbl, st_bg, st_fg = status_palette.get(st, status_palette["pending"])
+            border_c = "#4C1D24" if st == "error" else ("#1D3B32" if st == "done" else ("#3A2028" if st == "running" else self.BORDER))
+
+            card = ctk.CTkFrame(
+                self.queue_scroll, corner_radius=11, fg_color=self.BG_CARD,
+                border_width=1, border_color=border_c,
+            )
+            card.grid(row=row_idx, column=0, padx=8, pady=(6 if row_idx == 0 else 4, 4), sticky="ew")
+            card.grid_columnconfigure(0, weight=1)
+
+            left = ctk.CTkFrame(card, fg_color="transparent")
+            left.grid(row=0, column=0, padx=12, pady=9, sticky="ew")
+            left.grid_columnconfigure(0, weight=1)
+
+            title_txt = str(item.get("title") or "Видео")
+            if len(title_txt) > 68:
+                title_txt = title_txt[:65] + "..."
+            ctk.CTkLabel(
+                left, text=title_txt, anchor="w",
+                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), text_color=self.TEXT_MAIN,
+            ).grid(row=0, column=0, sticky="w")
+
+            sub_txt = str(item.get("detail") or "")
+            if len(sub_txt) > 105:
+                sub_txt = sub_txt[:102] + "..."
+            ctk.CTkLabel(
+                left, text=sub_txt, anchor="w",
+                font=ctk.CTkFont(family="Segoe UI", size=10),
+                text_color=self.RED_SOFT if st == "error" else self.TEXT_MUTED,
+            ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+            right = ctk.CTkFrame(card, fg_color="transparent")
+            right.grid(row=0, column=1, padx=(6, 12), pady=9, sticky="e")
+
+            ctk.CTkLabel(
+                right, text=st_lbl, height=24, corner_radius=12, padx=10,
+                fg_color=st_bg, text_color=st_fg,
+                font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            ).pack(side="left", padx=(0, 6))
+
+            out_dir = item.get("out_dir")
+            if out_dir and os.path.isdir(out_dir):
+                ctk.CTkButton(
+                    right, text="📂", width=30, height=26, corner_radius=7,
+                    fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+                    border_width=1, border_color=self.BORDER_LIGHT,
+                    font=ctk.CTkFont(family="Segoe UI", size=11),
+                    command=lambda d=out_dir: os.startfile(d) if os.path.isdir(d) else None,
+                ).pack(side="left")
+
     def _get_srt_lang_config(self) -> tuple[str, Optional[set[str]], str]:
         choice = self.srt_lang_menu.get()
         cfg = SUB_LANG_MODES.get(choice, SUB_LANG_MODES["Англи / Япон (EN/JA)"])
@@ -1030,6 +1646,7 @@ class VideoDownloaderGUI(ctk.CTk):
         elif value == "Зөвхөн Англи (EN)" and self.whisper_mode_menu.get() == "Япон дуу → Япон SRT":
             self.whisper_mode_menu.set("Япон дуу → Англи SRT")
         self.verified_info = None
+        self._verified_at = 0.0
         self.save_settings()
 
     def _on_srt_method_changed(self, value: str):
@@ -1046,26 +1663,43 @@ class VideoDownloaderGUI(ctk.CTk):
             self.ocr_frame.grid_remove()
 
     def _switch_console_tab(self, tab_name: str):
-        if tab_name == "SRT Урьдчилан харах":
-            self.log_text.grid_remove()
+        self.queue_scroll.grid_remove()
+        self.srt_text.grid_remove()
+        self.log_text.grid_remove()
+        if tab_name in ("SRT Харах", "SRT Урьдчилан харах"):
             self.srt_text.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
-        else:
-            self.srt_text.grid_remove()
+        elif tab_name == "Ажиллагааны Лог":
+            self._log_error_count = 0
+            self.log_alert_badge.configure(text="")
             self.log_text.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        else:
+            self.queue_scroll.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
 
     def set_state(self, state: str):
         styles = {
-            "ready": ("● БЭЛЭН", "#12261E", "#34D399"),
-            "checking": ("● ШАЛГАЖ БАЙНА", "#172554", "#60A5FA"),
-            "downloading": ("● ТАТАЖ БАЙНА", "#2E1015", "#FB7185"),
-            "srt": ("● SRT ҮҮСГЭЖ БАЙНА", "#1E1B4B", "#818CF8"),
-            "translating": ("● ОРЧУУЛЖ БАЙНА", "#0F2922", "#34D399"),
-            "done": ("● ДУУСЛАА", "#12261E", "#34D399"),
+            "ready": ("● БЭЛЭН", "#10281F", "#34D399"),
+            "checking": ("● ШАЛГАЖ БАЙНА", "#142442", "#60A5FA"),
+            "downloading": ("● ТАТАЖ БАЙНА", "#2D1116", "#FB7185"),
+            "srt": ("● SRT ҮҮСГЭЖ БАЙНА", "#1B1E3F", "#818CF8"),
+            "translating": ("● ОРЧУУЛЖ БАЙНА", "#0E2822", "#34D399"),
+            "done": ("● ДУУСЛАА", "#10281F", "#34D399"),
             "error": ("● АЛДАА", "#2F1215", "#F87171"),
             "cancelled": ("● ЗОГСООСОН", "#2D220D", "#FBBF24"),
         }
         text, bg, fg = styles.get(state, styles["ready"])
-        self.after(0, lambda: self.state_badge.configure(text=text, fg_color=bg, text_color=fg))
+
+        def _upd():
+            self.state_badge.configure(text=text, fg_color=bg, text_color=fg)
+            if state == "error":
+                self.metric_stage.configure(text="Алдаа", text_color=self.RED_SOFT)
+            elif state == "cancelled":
+                self.metric_stage.configure(text="Зогсоосон", text_color=self.AMBER)
+            elif state == "done":
+                self.metric_stage.configure(text_color="#34D399")
+            elif state in ("ready", "checking", "downloading", "srt", "translating"):
+                self.metric_stage.configure(text_color="#F8FAFC")
+
+        self.after(0, _upd)
 
     def log(self, message: str):
         def _append():
@@ -1077,7 +1711,7 @@ class VideoDownloaderGUI(ctk.CTk):
                 tag = "err"
             elif any(k in message for k in ("⚠️", "Зогсоо", "зогсоо")):
                 tag = "warn"
-            elif any(k in message for k in ("🔎", "🤖", "👁️", "🌍", "🎬", "⬇️", "🎙️", "🔑")):
+            elif any(k in message for k in ("🔎", "🤖", "👁️", "🌍", "🎬", "⬇️", "🎙️", "🔑", "🔄")):
                 tag = "accent"
             else:
                 tag = "info"
@@ -1088,6 +1722,10 @@ class VideoDownloaderGUI(ctk.CTk):
             tb.insert("end", message + "\n", tag)
             self.log_text.see("end")
             self.log_text.configure(state="disabled")
+
+            if tag == "err" and self.view_tab_switch.get() != "Ажиллагааны Лог":
+                self._log_error_count += 1
+                self.log_alert_badge.configure(text=f"● Логт {self._log_error_count} алдаа")
 
         self.after(0, _append)
 
@@ -1124,14 +1762,21 @@ class VideoDownloaderGUI(ctk.CTk):
             self.progress_bar.set(pct / 100.0)
             self.percent_label.configure(text=f"{pct:.1f}%")
             if status is not None:
-                self.stats_label.configure(text=status)
+                clean = str(status).replace("\n", " ").strip()
+                if len(clean) > 88:
+                    clean = clean[:85] + "..."
+                self.stats_label.configure(text=clean)
 
         self.after(0, _upd)
 
     def copy_active_view(self):
         tab = self.view_tab_switch.get()
-        widget = self.srt_text if tab == "SRT Урьдчилан харах" else self.log_text
-        content = widget.get("0.0", "end").strip()
+        if tab == "Дараалал":
+            lines = [f"[{it.get('status', '')}] {it.get('title', '')} — {it.get('detail', '')}" for it in self._queue_items]
+            content = "\n".join(lines).strip()
+        else:
+            widget = self.srt_text if tab == "SRT Харах" else self.log_text
+            content = widget.get("0.0", "end").strip()
         if not content:
             return
         self.clipboard_clear()
@@ -1140,10 +1785,18 @@ class VideoDownloaderGUI(ctk.CTk):
 
     def clear_active_view(self):
         tab = self.view_tab_switch.get()
-        widget = self.srt_text if tab == "SRT Урьдчилан харах" else self.log_text
+        if tab == "Дараалал":
+            if not self.working:
+                self._queue_items.clear()
+                self._render_queue_view()
+            return
+        widget = self.srt_text if tab == "SRT Харах" else self.log_text
         widget.configure(state="normal")
         widget.delete("0.0", "end")
         widget.configure(state="disabled")
+        if tab == "Ажиллагааны Лог":
+            self._log_error_count = 0
+            self.log_alert_badge.configure(text="")
 
     def browse_folder(self):
         folder = filedialog.askdirectory(initialdir=self.path_entry.get().strip() or os.path.expanduser("~"))
@@ -1168,7 +1821,7 @@ class VideoDownloaderGUI(ctk.CTk):
             )
         else:
             self.hanime_login_btn.configure(
-                text="HANIME.TV НЭВТРЭХ", border_color=self.CRIMSON, text_color=self.TEXT_MAIN
+                text="HANIME.TV НЭВТРЭХ", border_color=self.BORDER_LIGHT, text_color=self.TEXT_MAIN
             )
 
     def _set_busy(self, busy: bool):
@@ -1181,6 +1834,8 @@ class VideoDownloaderGUI(ctk.CTk):
             self.series_btn.configure(state=state)
             self.pick_local_video_btn.configure(state=state)
             self.translate_existing_srt_btn.configure(state=state)
+            if hasattr(self, "ytdlp_update_btn"):
+                self.ytdlp_update_btn.configure(state=state)
             if not self.capturing:
                 self.browser_capture_btn.configure(state=state)
             self.cancel_button.configure(state="normal" if busy else "disabled")
@@ -1188,13 +1843,17 @@ class VideoDownloaderGUI(ctk.CTk):
         self.after(0, _upd)
 
     def _reset_metrics(self, stage_text: str = "Бэлдэж байна"):
+        self._speed_history = []
+
         def _upd():
-            self.metric_stage.configure(text=stage_text)
+            self.metric_stage.configure(text=stage_text, text_color="#F8FAFC")
             self.metric_progress.configure(text="0 / 0")
             self.metric_size_cues.configure(text="0.0 MB")
             self.metric_speed.configure(text="0.00 MB/s")
             self.progress_bar.set(0.0)
             self.percent_label.configure(text="0.0%")
+            self.stats_label.configure(text_color=self.TEXT_SUB)
+            self._draw_sparkline()
 
         self.after(0, _upd)
 
@@ -1229,8 +1888,10 @@ class VideoDownloaderGUI(ctk.CTk):
         vids = [q for q in info.get("qualities", []) if q.get("kind") != "subtitle-only"]
 
         self.verified_info = info
+        self._verified_at = time.time()
         self.local_video_path = None
         self.parsed_extra_headers = dict(info.get("extra_headers") or {})
+        self._hide_error_banner()
 
         req_mode = info.get("requested_mode", "auto")
 
@@ -1263,8 +1924,8 @@ class VideoDownloaderGUI(ctk.CTk):
             for c in preview_cues[:40]:
                 self.append_srt_cue(c)
             self.after(0, lambda: (
-                self.view_tab_switch.set("SRT Урьдчилан харах"),
-                self._switch_console_tab("SRT Урьдчилан харах"),
+                self.view_tab_switch.set("SRT Харах"),
+                self._switch_console_tab("SRT Харах"),
                 self.metric_stage.configure(text="Chrome-оос авлаа"),
                 self.metric_progress.configure(text=f"{len(vids)} видео"),
                 self.metric_size_cues.configure(text=f"{len(preview_cues)} мөр"),
@@ -1289,24 +1950,24 @@ class VideoDownloaderGUI(ctk.CTk):
                 if st["is_open"]:
                     n_tabs = len(st.get("open_tabs") or [])
                     self.chrome_status_label.configure(
-                        text=f"● Chrome нээлттэй ({n_tabs} таб)", text_color="#60A5FA"
+                        text=f"● Chrome ({n_tabs} таб)", text_color="#60A5FA"
                     )
-                    self.browser_capture_btn.configure(text="🌐 Шинэ таб нээх")
+                    self.browser_capture_btn.configure(text="🌐 Шинэ таб")
                     self.chrome_grab_btn.configure(state="normal")
                     self.chrome_close_btn.configure(state="normal")
                     self.chrome_clear_btn.configure(state="normal")
                     self.after(3000, self._refresh_chrome_badge)
                 elif st["has_profile"]:
                     cnt = st.get("cookie_count", 0)
-                    lbl = f"● Chrome хадгалагдсан ({cnt} cookie)" if cnt else "● Chrome session хадгалагдсан"
+                    lbl = f"● Chrome ({cnt})" if cnt else "● Chrome бэлэн"
                     self.chrome_status_label.configure(text=lbl, text_color="#34D399")
-                    self.browser_capture_btn.configure(text="🌐 Chrome-оор нэвтрэх")
+                    self.browser_capture_btn.configure(text="🌐 Нээх")
                     self.chrome_grab_btn.configure(state="disabled")
                     self.chrome_close_btn.configure(state="disabled")
                     self.chrome_clear_btn.configure(state="normal")
                 else:
-                    self.chrome_status_label.configure(text="○ Chrome: Нэвтрээгүй", text_color=self.TEXT_MUTED)
-                    self.browser_capture_btn.configure(text="🌐 Chrome-оор нэвтрэх")
+                    self.chrome_status_label.configure(text="○ Chrome", text_color=self.TEXT_MUTED)
+                    self.browser_capture_btn.configure(text="🌐 Нээх")
                     self.chrome_grab_btn.configure(state="disabled")
                     self.chrome_close_btn.configure(state="disabled")
                     self.chrome_clear_btn.configure(state="disabled")
@@ -1596,8 +2257,10 @@ class VideoDownloaderGUI(ctk.CTk):
                     log_cb=self.log,
                 )
                 self.verified_info = info
+                self._verified_at = time.time()
                 self.local_video_path = None
                 self.parsed_extra_headers = dict(info.get("extra_headers") or {})
+                self._hide_error_banner()
 
                 def _sync_after_capture():
                     self.url_entry.delete(0, "end")
@@ -1635,13 +2298,14 @@ class VideoDownloaderGUI(ctk.CTk):
             except Exception as e:
                 self.log(f"❌ {e}")
                 self.set_progress(0.0, "Хадмал/видео баригдсангүй")
+                self._show_error_banner(str(e), allow_refresh=False)
                 self.set_state("error")
             finally:
                 self.capturing = False
                 self.after(0, lambda: self.browser_capture_btn.configure(
-                    text="🌐 Браузераар нээж SRT / Видео барих",
-                    fg_color="#1D4ED8",
-                    hover_color="#1E40AF",
+                    text="🌐 Нээх",
+                    fg_color=self.SURFACE,
+                    hover_color=self.SURFACE_HOVER,
                     state="normal",
                 ))
                 self._set_busy(False)
@@ -1800,6 +2464,7 @@ class VideoDownloaderGUI(ctk.CTk):
             return
 
         self.local_video_path = None
+        self._hide_error_banner()
         self.cancel_event.clear()
         self._set_busy(True)
         self.set_state("checking")
@@ -1821,6 +2486,7 @@ class VideoDownloaderGUI(ctk.CTk):
                     log_cb=self.log,
                 )
                 self.verified_info = info
+                self._verified_at = time.time()
                 self.parsed_extra_headers = dict(info.get("extra_headers") or extra_headers or {})
                 self._apply_verified_info(info)
                 caps = info.get("captured_subtitles") or []
@@ -1834,8 +2500,8 @@ class VideoDownloaderGUI(ctk.CTk):
                     for c in preview_cues[:40]:
                         self.append_srt_cue(c)
                     self.after(0, lambda: (
-                        self.view_tab_switch.set("SRT Урьдчилан харах"),
-                        self._switch_console_tab("SRT Урьдчилан харах"),
+                        self.view_tab_switch.set("SRT Харах"),
+                        self._switch_console_tab("SRT Харах"),
                     ))
                     tr_hint = " + Монгол руу орчуулна уу" if do_translate_mn else ""
                     self.log(
@@ -1851,6 +2517,7 @@ class VideoDownloaderGUI(ctk.CTk):
             except Exception as e:
                 self.log(f"❌ Шалгахад алдаа гарлаа: {e}")
                 self.set_progress(0.0, "Шалгалт амжилтгүй боллоо")
+                self._show_error_banner(str(e), allow_refresh=False)
                 self.set_state("error")
             finally:
                 self._set_busy(False)
@@ -1877,10 +2544,12 @@ class VideoDownloaderGUI(ctk.CTk):
         pref_q = (self.settings.get("quality") or "1080p").lower()
         default_q = next((x for x in unlocked_opts if x.lower() == pref_q), unlocked_opts[0] if unlocked_opts else qual_options[0])
 
+        checked_ts = time.strftime("%H:%M")
+
         def _upd_ui():
-            self.site_badge_label.configure(text=f"● {site}", text_color="#34D399")
+            self.site_badge_label.configure(text=f"● {site} · {checked_ts}", text_color="#34D399")
             self.video_title_label.configure(text=title)
-            self.video_meta_label.configure(text=f"Хугацаа: {dur}  |  Хадмал: {sub_label}")
+            self.video_meta_label.configure(text=f"Хугацаа: {dur}  ·  Хадмал: {sub_label}")
             self.quality_menu.configure(values=qual_options)
             if default_q:
                 self.quality_menu.set(default_q)
@@ -1937,8 +2606,9 @@ class VideoDownloaderGUI(ctk.CTk):
         self._set_busy(True)
         self.set_state("translating")
         self.clear_srt_preview(f"─── Монгол орчуулга: {os.path.basename(out_mn)} ───")
-        self.view_tab_switch.set("SRT Урьдчилан харах")
-        self._switch_console_tab("SRT Урьдчилан харах")
+        self.view_tab_switch.set("SRT Харах")
+        self._switch_console_tab("SRT Харах")
+        self._hide_error_banner()
         self._task_started_at = time.time()
 
         def worker():
@@ -2215,9 +2885,24 @@ class VideoDownloaderGUI(ctk.CTk):
         self.last_output_dir = series_dir
 
         self.cancel_event.clear()
+        self._hide_error_banner()
         self._set_busy(True)
         self._task_started_at = time.time()
         self.clear_srt_preview()
+        self.after(0, lambda: (
+            self.view_tab_switch.set("Дараалал"),
+            self._switch_console_tab("Дараалал"),
+        ))
+        self._queue_set_items([
+            {
+                "id": f"ep_{idx_q}",
+                "title": f"{idx_q}. {ep.get('label') or f'Episode {idx_q:02d}'} — {ep.get('title') or series_name}",
+                "detail": f"{opts['selected_quality']} · {opts['mode']} · Хүлээж байна",
+                "status": "pending",
+                "out_dir": "",
+            }
+            for idx_q, ep in enumerate(episodes, start=1)
+        ])
         self.log(f"📚 Цуврал таталт эхэллээ: '{series_name}' — нийт {len(episodes)} анги")
         self.log(f"📂 Хавтас: {series_dir}")
 
@@ -2229,9 +2914,11 @@ class VideoDownloaderGUI(ctk.CTk):
             try:
                 for idx_ep, ep in enumerate(episodes, start=1):
                     core.check_cancel(self.cancel_event)
+                    q_id = f"ep_{idx_ep}"
                     ep_lbl = ep.get("label") or f"Episode {idx_ep:02d}"
                     ep_url = ep["url"]
                     prefix = f"[{idx_ep}/{total_eps}] "
+                    self._queue_update_item(q_id, status="running", detail=f"{opts['selected_quality']} · {opts['mode']} · Татаж байна...")
                     self.log(f"\n━━━ {prefix}{ep_lbl} эхэллээ: {ep_url} ━━━")
                     try:
                         ep_dir, _sdir, summary_files = self._execute_single_episode(
@@ -2247,11 +2934,16 @@ class VideoDownloaderGUI(ctk.CTk):
                         if (self.verified_info or {}).get("site") == "browser-capture":
                             use_chrome_directly = True
                         succeeded.append(ep_lbl)
+                        files_txt = ", ".join(summary_files) if summary_files else "Хадгалагдлаа"
+                        self._queue_update_item(q_id, status="done", detail=f"Файлууд: {files_txt}", out_dir=ep_dir)
                         self.log(f"✅ {prefix}{ep_lbl} дууслаа → {ep_dir} ({', '.join(summary_files)})")
                     except core.TaskCancelled:
+                        self._queue_update_item(q_id, status="cancelled", detail="Хэрэглэгчийн хүсэлтээр зогслоо")
                         raise
                     except Exception as ep_err:
                         failed.append((ep_lbl, str(ep_err)))
+                        diag = self._classify_error(str(ep_err))
+                        self._queue_update_item(q_id, status="error", detail=diag["title"] + " — " + str(ep_err)[:90])
                         self.log(f"❌ {prefix}{ep_lbl} алдаа: {ep_err} — дараагийн анги руу шилжиж байна...")
 
                 total_elapsed = core.format_duration(time.time() - self._task_started_at)
@@ -2269,6 +2961,12 @@ class VideoDownloaderGUI(ctk.CTk):
                 if failed:
                     self.log("⚠️ Алдаатай ангиуд: " + "; ".join(f"{lbl}: {err}" for lbl, err in failed))
                 self.log(f"📂 Цувралын хавтас: {series_dir}")
+                self._handle_task_finished(
+                    title="MYTOON Studio — Цуврал дууслаа",
+                    summary=f"{series_name}: {len(succeeded)}/{total_eps} анги бэлэн боллоо ({total_elapsed})",
+                    out_dir=series_dir,
+                    is_error=(len(succeeded) == 0 and bool(failed)),
+                )
             except core.TaskCancelled:
                 self.log(f"⚠️ Цуврал таталтыг зогсоолоо (дууссан: {len(succeeded)}/{total_eps}).")
                 self.set_progress(0.0, "Зогсоосон")
@@ -2381,6 +3079,7 @@ class VideoDownloaderGUI(ctk.CTk):
                         log_cb=self.log,
                     )
                     self.verified_info = info
+                    self._verified_at = time.time()
                     self._apply_verified_info(info)
 
                 raw_title = custom_name or info.get("title") or info.get("slug") or "Video"
@@ -2456,6 +3155,18 @@ class VideoDownloaderGUI(ctk.CTk):
                         mb = d.get("bytes", 0) / (1024 * 1024)
                         spd = d.get("speed_bps", 0.0) / (1024 * 1024)
                         track_lbl = d.get("track") or "Видео"
+                        elapsed = max(0.1, time.time() - ep_started)
+                        eta_txt = ""
+                        if d.get("stage") != "mux":
+                            if chosen_kind == "direct-media" and tot > done > 0 and spd > 0.05:
+                                eta_sec = max(0.0, (tot - done) / spd)
+                                eta_txt = f" · ~{core.format_duration(eta_sec)}"
+                            elif tot > done > 0:
+                                rate = done / elapsed
+                                if rate > 0.01:
+                                    eta_sec = max(0.0, (tot - done) / rate)
+                                    eta_txt = f" · ~{core.format_duration(eta_sec)}"
+
                         if d.get("stage") == "mux":
                             stage_txt = f"{batch_prefix}FFmpeg MP4 нэгтгэж байна..."
                             prog_txt = f"{done} / {tot}"
@@ -2466,7 +3177,11 @@ class VideoDownloaderGUI(ctk.CTk):
                             stage_txt = f"{batch_prefix}{track_lbl} татаж байна: {done} / {tot} ({mb:.1f} MB)"
                             prog_txt = f"{done} / {tot}"
                         self.set_progress(pct, stage_txt)
-                        spd_txt = f"{spd:.2f} MB/s" if spd > 0 else core.format_duration(time.time() - ep_started)
+                        if spd > 0.01:
+                            self._push_speed_sample(spd)
+                            spd_txt = f"{spd:.1f} MB/s{eta_txt}"
+                        else:
+                            spd_txt = core.format_duration(elapsed)
                         self.after(0, lambda p=prog_txt, m=f"{mb:.1f} MB", s=spd_txt: (
                             self.metric_progress.configure(text=p),
                             self.metric_size_cues.configure(text=m),
@@ -2775,7 +3490,7 @@ class VideoDownloaderGUI(ctk.CTk):
     # ------------------------------------------------------------------
     # Main Single Download + SRT Pipeline
     # ------------------------------------------------------------------
-    def start_pipeline(self):
+    def start_pipeline(self, force_refresh: bool = False):
         if self.working:
             return
         raw_input = self.url_entry.get().strip()
@@ -2807,11 +3522,38 @@ class VideoDownloaderGUI(ctk.CTk):
                 messagebox.showwarning("Анхаар", "Хүчинтэй URL эсвэл cURL команд оруулна уу.")
                 return
 
-        pre_info = self.verified_info
+        pre_info = None if force_refresh else self.verified_info
+        # Auto-refresh stale cached stream URLs (> 15 min old) so expired CDN links don't crash!
+        if (
+            pre_info is not None
+            and not is_local_file
+            and self._verified_at > 0
+            and (time.time() - self._verified_at) >= 900
+            and pre_info.get("site") not in ("direct-hls", "direct-media", "direct-subtitle")
+        ):
+            stale_mins = int((time.time() - self._verified_at) // 60)
+            self.log(f"🔄 Линк {stale_mins} минутын өмнө шалгагдсан тул шинэ урсгал автоматаар татаж байна...")
+            pre_info = None
+            self.verified_info = None
+
+        self._hide_error_banner()
         self.cancel_event.clear()
         self._set_busy(True)
         self._task_started_at = time.time()
         self.clear_srt_preview()
+
+        q_title = (
+            opts["custom_name"]
+            or (pre_info.get("title") if pre_info else "")
+            or (os.path.basename(raw_input) if is_local_file else parsed_url[:64])
+        )
+        self._queue_set_items([{
+            "id": "single_1",
+            "title": q_title,
+            "detail": f"{opts['selected_quality']} · {opts['mode']} · Эхэлж байна...",
+            "status": "running",
+            "out_dir": "",
+        }])
 
         def worker():
             try:
@@ -2826,22 +3568,47 @@ class VideoDownloaderGUI(ctk.CTk):
                 )
                 self.last_output_dir = ep_dir
                 total_elapsed = core.format_duration(time.time() - self._task_started_at)
+                final_title = (self.verified_info or {}).get("title") or q_title
+                files_txt = ", ".join(summary_files) if summary_files else "Хадгалагдлаа"
+                self._queue_update_item(
+                    "single_1",
+                    title=final_title,
+                    status="done",
+                    detail=f"Дууслаа ({total_elapsed}) · {files_txt}",
+                    out_dir=ep_dir,
+                )
                 self.after(0, lambda: (
-                    self.metric_stage.configure(text="Дууслаа"),
+                    self.metric_stage.configure(text="Дууслаа", text_color="#34D399"),
                     self.metric_speed.configure(text=total_elapsed),
                 ))
                 self.set_progress(100.0, f"Бүх үйлдэл амжилттай дууслаа ({total_elapsed})")
                 self.set_state("done")
                 self.log(f"🎉 Бүх ажил дууслаа ({total_elapsed})! Хадгалсан файлууд: {', '.join(summary_files)}")
                 self.log(f"📂 Хавтас: {ep_dir}")
+                self._handle_task_finished(
+                    title="MYTOON Studio — Таталт дууслаа",
+                    summary=f"{final_title} ({total_elapsed}) · {files_txt}",
+                    out_dir=ep_dir,
+                    is_error=False,
+                )
             except core.TaskCancelled:
+                self._queue_update_item("single_1", status="cancelled", detail="Хэрэглэгчийн хүсэлтээр зогслоо")
                 self.log("⚠️ Үйлдэл хэрэглэгчийн хүсэлтээр зогслоо.")
                 self.set_progress(0.0, "Зогсоосон")
                 self.set_state("cancelled")
             except Exception as e:
+                diag = self._classify_error(str(e))
+                self._queue_update_item("single_1", status="error", detail=f"{diag['title']} — {str(e)[:95]}")
                 self.log(f"❌ Алдаа гарлаа: {e}")
-                self.set_progress(0.0, f"Алдаа: {e}")
+                self.set_progress(0.0, diag["summary"])
+                self._show_error_banner(str(e), allow_refresh=(not is_local_file))
                 self.set_state("error")
+                self._handle_task_finished(
+                    title="MYTOON Studio — Алдаа",
+                    summary=f"{q_title}: {diag['title']}",
+                    out_dir=None,
+                    is_error=True,
+                )
             finally:
                 self._set_busy(False)
 

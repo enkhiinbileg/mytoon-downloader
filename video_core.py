@@ -165,9 +165,34 @@ def detect_whisper_device(device_pref: str = "auto") -> tuple[str, str, str]:
     return "cpu", "int8", "CPU (int8)"
 
 
+USER_TOOLS_DIR = os.path.join(
+    os.getenv("LOCALAPPDATA") or os.path.expanduser("~"),
+    "MYTOON-VideoStudio",
+    "tools",
+)
+
+
+def _is_dir_writable(dir_path: str) -> bool:
+    try:
+        os.makedirs(dir_path, exist_ok=True)
+        probe = os.path.join(dir_path, f".wprobe_{os.getpid()}_{int(time.time() * 1000)}")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("1")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
 def find_executable(name: str) -> Optional[str]:
-    """Locate ffmpeg, ffprobe, or yt-dlp reliably on Windows (bundled portable tools first)."""
+    """Locate ffmpeg, ffprobe, or yt-dlp reliably on Windows (user-updated & bundled tools first)."""
     exe = name if name.lower().endswith(".exe") else f"{name}.exe"
+
+    # 0. User-updated tools take priority for yt-dlp so 1-click updates activate immediately
+    if exe.lower() == "yt-dlp.exe":
+        user_yt = os.path.join(USER_TOOLS_DIR, "yt-dlp.exe")
+        if os.path.isfile(user_yt):
+            return user_yt
 
     # 1. Bundled portable tools next to the executable / script or inside _MEIPASS
     search_roots = []
@@ -185,6 +210,11 @@ def find_executable(name: str) -> Optional[str]:
         ):
             if os.path.isfile(cand):
                 return cand
+
+    # 1b. Other tools in USER_TOOLS_DIR
+    user_other = os.path.join(USER_TOOLS_DIR, exe)
+    if os.path.isfile(user_other):
+        return user_other
 
     # 2. System PATH
     found = shutil.which(name)
@@ -218,7 +248,10 @@ def find_executable(name: str) -> Optional[str]:
 
 
 def _ytdlp_cmd_prefix() -> Optional[list[str]]:
-    """Return command prefix to invoke yt-dlp (works both standalone-frozen and dev)."""
+    """Return command prefix to invoke yt-dlp (user-updated binary > bundled binary > module)."""
+    user_yt = os.path.join(USER_TOOLS_DIR, "yt-dlp.exe")
+    if os.path.isfile(user_yt):
+        return [user_yt]
     if getattr(sys, "frozen", False):
         app_dir = os.path.dirname(os.path.abspath(sys.executable))
         for cand in (os.path.join(app_dir, "tools", "yt-dlp.exe"), os.path.join(app_dir, "yt-dlp.exe")):
@@ -239,6 +272,215 @@ def _ytdlp_cmd_prefix() -> Optional[list[str]]:
     except Exception:
         pass
     return None
+
+
+def get_ytdlp_version() -> tuple[str, str]:
+    """Return (version_string, binary_or_module_label) for the active yt-dlp."""
+    prefix = _ytdlp_cmd_prefix()
+    if not prefix:
+        return "", ""
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            prefix + ["--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=creationflags,
+        )
+        ver = (res.stdout or "").strip().splitlines()
+        ver_str = ver[0].strip() if ver else ""
+        return ver_str, " ".join(prefix)
+    except Exception:
+        return "", " ".join(prefix)
+
+
+def check_ytdlp_latest_version(timeout: float = 8.0) -> Optional[str]:
+    """Resolve the latest official yt-dlp release tag via GitHub redirect (zero API rate-limit)."""
+    try:
+        with httpx.Client(follow_redirects=False, timeout=timeout, headers={"User-Agent": "MYTOON-Studio/2.0"}) as cli:
+            r = cli.get("https://github.com/yt-dlp/yt-dlp/releases/latest")
+            loc = r.headers.get("location") or ""
+            m = re.search(r"/tag/([^/?#]+)", loc)
+            if m:
+                return m.group(1).strip()
+        with httpx.Client(follow_redirects=True, timeout=timeout, headers={"User-Agent": "MYTOON-Studio/2.0"}) as cli:
+            r = cli.head("https://github.com/yt-dlp/yt-dlp/releases/latest")
+            m = re.search(r"/tag/([^/?#]+)", str(r.url))
+            if m:
+                return m.group(1).strip()
+    except Exception:
+        pass
+    return None
+
+
+def update_ytdlp_binary(
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """Download & SHA-256 verify the latest official yt-dlp.exe into user tools dir."""
+    import hashlib
+
+    log = log_cb or (lambda _m: None)
+    prog = progress_cb or (lambda _p, _m: None)
+
+    old_ver, _ = get_ytdlp_version()
+    prog(5.0, "yt-dlp сүүлийн хувилбарыг шалгаж байна...")
+    latest_ver = check_ytdlp_latest_version(timeout=10.0)
+    if latest_ver and old_ver and old_ver.strip() == latest_ver.strip():
+        user_yt = os.path.join(USER_TOOLS_DIR, "yt-dlp.exe")
+        if os.path.isfile(user_yt) or find_executable("yt-dlp"):
+            prog(100.0, f"yt-dlp аль хэдийн сүүлийн хувилбар байна ({old_ver})")
+            log(f"✅ yt-dlp аль хэдийн сүүлийн хувилбар байна ({old_ver}).")
+            return {
+                "ok": True,
+                "updated": False,
+                "old_version": old_ver,
+                "new_version": old_ver,
+                "path": user_yt if os.path.isfile(user_yt) else (find_executable("yt-dlp") or ""),
+            }
+
+    # Prefer writable app tools dir if already used, otherwise USER_TOOLS_DIR (always user-writable)
+    target_dir = USER_TOOLS_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    dest_exe = os.path.join(target_dir, "yt-dlp.exe")
+    part_exe = dest_exe + ".part"
+
+    base_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
+    log(f"⬇️ yt-dlp шинэ хувилбар ({latest_ver or 'latest'}) татаж байна...")
+    prog(12.0, f"yt-dlp ({latest_ver or 'latest'}) татаж байна...")
+
+    timeout = httpx.Timeout(connect=15.0, read=45.0, write=15.0, pool=15.0)
+    with httpx.Client(follow_redirects=True, timeout=timeout, headers={"User-Agent": "MYTOON-Studio/2.0"}) as cli:
+        sums_resp = cli.get(base_url + "SHA2-256SUMS")
+        expected_sha = ""
+        if sums_resp.status_code == 200:
+            for line in sums_resp.text.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[-1].lstrip("*").lower() == "yt-dlp.exe":
+                    expected_sha = parts[0].lower()
+                    break
+
+        hasher = hashlib.sha256()
+        downloaded = 0
+        try:
+            with cli.stream("GET", base_url + "yt-dlp.exe") as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("content-length") or 0)
+                with open(part_exe, "wb") as f:
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        hasher.update(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            pct = 15.0 + (downloaded / total) * 75.0
+                            prog(pct, f"yt-dlp татаж байна: {downloaded / 1048576:.1f} / {total / 1048576:.1f} MB")
+        except Exception:
+            try:
+                if os.path.exists(part_exe):
+                    os.remove(part_exe)
+            except Exception:
+                pass
+            raise
+
+    if downloaded < 5 * 1024 * 1024:
+        try:
+            os.remove(part_exe)
+        except Exception:
+            pass
+        raise RuntimeError(f"Татсан yt-dlp.exe хэт жижиг байна ({downloaded} байт).")
+
+    actual_sha = hasher.hexdigest().lower()
+    if expected_sha and actual_sha != expected_sha:
+        try:
+            os.remove(part_exe)
+        except Exception:
+            pass
+        raise RuntimeError("yt-dlp.exe SHA-256 баталгаажуулалт таарсангүй.")
+
+    os.replace(part_exe, dest_exe)
+    prog(95.0, "Шинэ yt-dlp хувилбарыг шалгаж байна...")
+    new_ver, _ = get_ytdlp_version()
+    new_ver = new_ver or latest_ver or "latest"
+    prog(100.0, f"yt-dlp шинэчлэгдлээ: {new_ver}")
+    log(f"✅ yt-dlp амжилттай шинэчлэгдлээ: {old_ver or 'хуучин'} → {new_ver}")
+    return {
+        "ok": True,
+        "updated": True,
+        "old_version": old_ver,
+        "new_version": new_ver,
+        "path": dest_exe,
+    }
+
+
+def send_windows_notification(title: str, message: str, icon_path: Optional[str] = None) -> None:
+    """Display a native Windows 10/11 toast notification asynchronously (zero extra deps)."""
+    if sys.platform != "win32":
+        return
+
+    def _fire():
+        try:
+            import winreg
+            from xml.sax.saxutils import escape as xml_escape
+
+            aumid = "MYTOON.VideoStudio"
+            try:
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\AppUserModelId\{aumid}") as k:
+                    winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, "MYTOON Video Studio")
+                    if icon_path and os.path.isfile(icon_path):
+                        winreg.SetValueEx(k, "IconUri", 0, winreg.REG_SZ, os.path.abspath(icon_path))
+            except Exception:
+                aumid = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+
+            t_xml = xml_escape(str(title or "MYTOON Studio")[:120])
+            m_xml = xml_escape(str(message or "")[:240])
+            ps = (
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+                "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; "
+                f"$xmlStr = '<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t_xml}</text><text id=\"2\">{m_xml}</text></binding></visual></toast>'; "
+                "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+                "$doc.LoadXml($xmlStr); "
+                "$toast = New-Object Windows.UI.Notifications.ToastNotification $doc; "
+                f"$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{aumid}'); "
+                "$notifier.Show($toast)"
+            )
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                creationflags=creationflags,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_fire, daemon=True).start()
+
+
+def execute_power_action(action: str) -> bool:
+    """Execute Windows Sleep or Shutdown safely (called only after user countdown completes)."""
+    if sys.platform != "win32":
+        return False
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        if action == "sleep":
+            subprocess.Popen(
+                ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                creationflags=creationflags,
+            )
+            return True
+        if action == "shutdown":
+            subprocess.Popen(
+                ["shutdown", "/s", "/t", "5", "/c", "MYTOON Studio: Таталт дууссан тул компьютер унтарч байна."],
+                creationflags=creationflags,
+            )
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def sanitize_filename(name: str, fallback: str = "Video") -> str:
@@ -4674,13 +4916,30 @@ def extract_video_info(
 # ---------------------------------------------------------------------------
 
 def _parse_hls_playlist(m3u8_text: str, base_url: str) -> dict:
-    """Parse key directive, optional EXT-X-MAP init segment, and segment entries from a media M3U8 playlist."""
+    """Parse key directive, optional EXT-X-MAP init segment, EXT-X-BYTERANGE, and segment entries."""
     lines = [ln.strip() for ln in m3u8_text.splitlines() if ln.strip()]
     key_info = None
     map_info = None
     segments = []
     header_lines = []
     pending_extinf = None
+    pending_byterange: Optional[tuple[int, Optional[int]]] = None
+    last_end_by_url: dict[str, int] = {}
+
+    def _parse_br(spec: str) -> Optional[tuple[int, Optional[int]]]:
+        s = (spec or "").strip().strip('"')
+        if not s:
+            return None
+        if "@" in s:
+            ln_s, off_s = s.split("@", 1)
+            try:
+                return int(ln_s), int(off_s)
+            except Exception:
+                return None
+        try:
+            return int(s), None
+        except Exception:
+            return None
 
     for ln in lines:
         if ln.startswith("#EXT-X-KEY:"):
@@ -4697,17 +4956,34 @@ def _parse_hls_playlist(m3u8_text: str, base_url: str) -> dict:
             attrs = dict(re.findall(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)', ln[len("#EXT-X-MAP:"):]))
             uri = attrs.get("URI", "").strip('"')
             if uri:
-                map_info = {"raw": ln, "uri": urljoin(base_url, uri)}
+                br_map = _parse_br(attrs.get("BYTERANGE", ""))
+                map_range = None
+                if br_map:
+                    mlen, moff = br_map
+                    start_m = moff if moff is not None else 0
+                    map_range = (start_m, start_m + mlen - 1)
+                map_info = {"raw": ln, "uri": urljoin(base_url, uri), "byte_range": map_range}
         elif ln.startswith("#EXTINF:"):
             pending_extinf = ln
+        elif ln.startswith("#EXT-X-BYTERANGE:"):
+            pending_byterange = _parse_br(ln[len("#EXT-X-BYTERANGE:"):])
         elif ln.startswith("#"):
             if not ln.startswith("#EXT-X-ENDLIST"):
                 header_lines.append(ln)
         else:
             seg_url = urljoin(base_url, ln)
+            byte_range = None
+            if pending_byterange is not None:
+                blen, boff = pending_byterange
+                start_b = boff if boff is not None else last_end_by_url.get(seg_url, 0)
+                end_b = start_b + blen - 1
+                last_end_by_url[seg_url] = end_b + 1
+                byte_range = (start_b, end_b)
+                pending_byterange = None
             segments.append({
                 "extinf": pending_extinf or "#EXTINF:10.0,",
                 "url": seg_url,
+                "byte_range": byte_range,
             })
             pending_extinf = None
 
@@ -4717,6 +4993,47 @@ def _parse_hls_playlist(m3u8_text: str, base_url: str) -> dict:
         "map": map_info,
         "segments": segments,
     }
+
+
+def _build_segment_header_variants(
+    seg_url: str,
+    m3u8_url: str,
+    base_headers: dict[str, str],
+) -> list[tuple[str, dict[str, str]]]:
+    """Generate prioritized header variants for HLS segment requests (handles cross-host CDNs)."""
+    variants: list[tuple[str, dict[str, str]]] = []
+    seen_keys: set[tuple[tuple[str, str], ...]] = set()
+
+    def _add(name: str, h: dict[str, str]) -> None:
+        h_clean = {k: v for k, v in h.items() if k and v is not None}
+        if not any(k.lower() == "accept" for k in h_clean):
+            h_clean["Accept"] = "*/*"
+        sig = tuple(sorted((k.lower(), v) for k, v in h_clean.items()))
+        if sig not in seen_keys:
+            seen_keys.add(sig)
+            variants.append((name, h_clean))
+
+    seg_host = (urlparse(seg_url).netloc or "").lower()
+    m3u8_p = urlparse(m3u8_url)
+    m3u8_host = (m3u8_p.netloc or "").lower()
+
+    # If segment host differs from playlist host, avoid sending foreign cookies first after original
+    _add("default", dict(base_headers))
+
+    no_cookie = {k: v for k, v in base_headers.items() if k.lower() != "cookie"}
+    _add("no-cookie", no_cookie)
+
+    no_origin_cookie = {k: v for k, v in no_cookie.items() if k.lower() != "origin"}
+    _add("no-origin", no_origin_cookie)
+
+    if m3u8_p.scheme and m3u8_host and m3u8_host != seg_host:
+        m3u8_ref = {k: v for k, v in no_origin_cookie.items() if k.lower() != "referer"}
+        m3u8_ref["Referer"] = f"{m3u8_p.scheme}://{m3u8_host}/"
+        _add("m3u8-referer", m3u8_ref)
+
+    ua = next((v for k, v in base_headers.items() if k.lower() == "user-agent"), USER_AGENT)
+    _add("minimal", {"User-Agent": ua, "Accept": "*/*"})
+    return variants
 
 
 def download_hls_video(
@@ -4733,8 +5050,9 @@ def download_hls_video(
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> str:
     """
-    Download an HLS stream (including AES-128 encrypted, fMP4, and separate #EXT-X-MEDIA audio tracks)
-    in parallel, then mux video + audio cleanly to MP4 via FFmpeg.
+    Download an HLS stream (including AES-128 encrypted, fMP4, EXT-X-BYTERANGE, and separate audio tracks)
+    in parallel with pre-flight header adaptation, per-worker clients, rate-limit throttling,
+    live progress heartbeat, and instant abort on error/cancel.
     """
     ffmpeg = find_executable("ffmpeg")
     if not ffmpeg:
@@ -4745,6 +5063,8 @@ def download_hls_video(
     check_cancel(cancel_event)
 
     req_headers = _build_request_headers(m3u8_url, referer=referer, extra_headers=extra_headers)
+    if not any(k.lower() == "accept" for k in req_headers):
+        req_headers["Accept"] = "*/*"
 
     out_dir = os.path.dirname(os.path.abspath(output_mp4))
     os.makedirs(out_dir, exist_ok=True)
@@ -4792,7 +5112,11 @@ def download_hls_video(
         has_map = False
         if parsed.get("map"):
             init_path = os.path.join(track_dir, "init.mp4")
-            ri = client.get(parsed["map"]["uri"])
+            map_h = {}
+            if parsed["map"].get("byte_range"):
+                bs, be = parsed["map"]["byte_range"]
+                map_h["Range"] = f"bytes={bs}-{be}"
+            ri = client.get(parsed["map"]["uri"], headers=map_h)
             ri.raise_for_status()
             with open(init_path, "wb") as inf:
                 inf.write(ri.content)
@@ -4800,26 +5124,24 @@ def download_hls_video(
             has_map = True
 
         total_segs = len(segments)
-        log(f"⬇️ {label_mn}: нийт {total_segs} сегмент татаж эхэллээ ({threads} урсгал)...")
+        eff_threads = max(1, min(16, int(threads)))
+        seg0 = segments[0]
+        seg0_host = urlparse(seg0["url"]).netloc or seg0["url"][:48]
+        has_byterange = any(s.get("byte_range") for s in segments)
+        br_tag = ", byte-range" if has_byterange else ""
+        log(f"⬇️ {label_mn}: нийт {total_segs} сегмент татаж эхэллээ ({eff_threads} урсгал{br_tag})...")
 
-        # Warm up DNS cache once before spawning worker threads (prevents concurrent Windows getaddrinfo failures)
+        # Warm up DNS cache once before spawning worker threads
         try:
-            seg0_p = urlparse(segments[0]["url"])
+            seg0_p = urlparse(seg0["url"])
             if seg0_p.hostname:
                 socket.getaddrinfo(seg0_p.hostname, seg0_p.port or (443 if seg0_p.scheme == "https" else 80))
         except Exception:
             pass
 
-        lock = threading.Lock()
-        done_count = 0
-        track_bytes = 0
-        t_start = time.time()
-        last_prog_ts = 0.0
-        last_log_ts = t_start
-        last_log_pct = 0
         seg_ext = ".m4s" if has_map else ".ts"
 
-        # Emit initial 0/total progress immediately so the UI shows live movement right away
+        # Emit initial 0/total progress immediately
         prog({
             "stage": "download",
             "track": label_mn,
@@ -4829,6 +5151,149 @@ def download_hls_video(
             "bytes": bytes_total_all,
             "speed_bps": 0.0,
         })
+
+        # --- PRE-FLIGHT SEGMENT #0 PROBE (fast fail + automatic header adaptation) ---
+        active_seg_headers = dict(req_headers)
+        seg0_path = os.path.join(track_dir, f"seg_00000{seg_ext}")
+        seg0_cached = resume and os.path.exists(seg0_path) and os.path.getsize(seg0_path) > 256
+        if not seg0_cached:
+            variants = _build_segment_header_variants(seg0["url"], track_url, req_headers)
+            probe_ok = False
+            probe_err = None
+            probe_timeout = httpx.Timeout(connect=10.0, read=18.0, write=10.0, pool=10.0)
+            for v_idx, (v_name, v_hdrs) in enumerate(variants):
+                check_cancel(cancel_event)
+                call_hdrs = dict(v_hdrs)
+                if seg0.get("byte_range"):
+                    bs, be = seg0["byte_range"]
+                    call_hdrs["Range"] = f"bytes={bs}-{be}"
+                try:
+                    with httpx.Client(headers=call_hdrs, timeout=probe_timeout, follow_redirects=True) as probe_cli:
+                        pr = probe_cli.get(seg0["url"])
+                    if pr.status_code in (200, 206):
+                        pdata = pr.content
+                        ct_low = (pr.headers.get("content-type") or "").lower()
+                        if "text/html" in ct_low and (b"just a moment" in pdata[:2048].lower() or b"<html" in pdata[:256].lower()):
+                            raise RuntimeError(
+                                f"Сегмент сервер ({seg0_host}) видео биш HTML/Cloudflare хуудас буцаалаа (HTTP {pr.status_code})."
+                            )
+                        if len(pdata) < 64:
+                            raise IOError(f"Segment #1 хэт жижиг ({len(pdata)} bytes)")
+                        tmp0 = seg0_path + ".part"
+                        with open(tmp0, "wb") as sf0:
+                            sf0.write(pdata)
+                        os.replace(tmp0, seg0_path)
+                        active_seg_headers = dict(v_hdrs)
+                        probe_ok = True
+                        if v_idx > 0:
+                            log(f"✓ Сегмент header таарууллаа ({v_name}) — {seg0_host} ({len(pdata)/1024:.0f} KB)")
+                        break
+                    else:
+                        cf_mit = (pr.headers.get("cf-mitigated") or "").lower()
+                        if cf_mit == "challenge":
+                            probe_err = f"Сегмент сервер ({seg0_host}) Cloudflare хамгаалалттай байна (HTTP {pr.status_code})."
+                            break
+                        probe_err = f"HTTP {pr.status_code}"
+                        if v_idx == 0:
+                            log(f"⚠️ 1-р сегмент ({seg0_host}) {probe_err} — өөр header хувилбараар туршиж байна...")
+                        # For 429/503, pause briefly, cap concurrency, and retry SAME headers once before trying next variant
+                        if pr.status_code in (429, 502, 503, 504):
+                            eff_threads = min(eff_threads, 4)
+                            time.sleep(1.5)
+                            with httpx.Client(headers=call_hdrs, timeout=probe_timeout, follow_redirects=True) as probe_cli2:
+                                pr2 = probe_cli2.get(seg0["url"])
+                            if pr2.status_code in (200, 206) and len(pr2.content) >= 64:
+                                tmp0 = seg0_path + ".part"
+                                with open(tmp0, "wb") as sf0:
+                                    sf0.write(pr2.content)
+                                os.replace(tmp0, seg0_path)
+                                active_seg_headers = dict(v_hdrs)
+                                probe_ok = True
+                                log(f"✓ Сегмент холболт сэргэлээ ({eff_threads} урсгал) — {seg0_host} ({len(pr2.content)/1024:.0f} KB)")
+                                break
+                            continue
+                except TaskCancelled:
+                    raise
+                except Exception as pe:
+                    probe_err = str(pe)
+                    if v_idx == 0:
+                        log(f"⚠️ 1-р сегмент ({seg0_host}) алдаа: {probe_err[:120]}")
+                    # If first try timed out or connection refused, don't retry 5 header variants slowly
+                    if any(k in probe_err.lower() for k in ("timed out", "timeout", "getaddrinfo", "connecterror")):
+                        if v_idx >= 1:
+                            break
+                        eff_threads = min(eff_threads, 6)
+                        time.sleep(1.0)
+
+            if not probe_ok:
+                err_low = (probe_err or "").lower()
+                if any(k in err_low for k in ("getaddrinfo", "name or service not known", "nodename", "temporary failure in name resolution", "errno 11001")):
+                    raise RuntimeError(
+                        f"DNS алдаа — серверийн хаяг олдсонгүй ({seg0_host}): {probe_err}. "
+                        f"Линкийн хугацаа дууссан эсвэл интернэт/DNS холболт тасарсан байж магадгүй — ангиа дахин шалгаад оролдоно уу."
+                    )
+                if any(k in err_low for k in ("http 401", "http 403", "http 410", "expired", "forbidden")):
+                    raise RuntimeError(
+                        f"Линкийн хугацаа дууссан эсвэл хандалт хаагдсан ({seg0_host}, {probe_err}): "
+                        f"Ангиа дахин шалгаж шинэ линк авсны дараа оролдоно уу."
+                    )
+                if any(k in err_low for k in ("http 429", "http 502", "http 503", "http 504")):
+                    raise RuntimeError(
+                        f"Сервер түр ачаалалтай байна ({seg0_host}, {probe_err}): "
+                        f"Урсгалыг 4 эсвэл 8 болгож бууруулаад дахин оролдоно уу."
+                    )
+                if any(k in err_low for k in ("timed out", "timeout", "connecterror", "connection reset", "remoteprotocolerror")):
+                    raise RuntimeError(
+                        f"Сүлжээний холболт тасарлаа ({seg0_host}): {probe_err}. "
+                        f"Интернэт холболтоо шалгаад дахин оролдоно уу."
+                    )
+                raise RuntimeError(
+                    f"Видео сегмент ({seg0_host}) татаж чадсангүй: {probe_err or 'Холболт амжилтгүй'}. "
+                    f"Ангиа дахин шалгаад оролдоно уу."
+                )
+
+        lock = threading.Lock()
+        done_count = 0
+        track_bytes = 0
+        t_start = time.time()
+        last_prog_ts = 0.0
+        last_log_ts = t_start
+        last_log_pct = 0
+        last_warn_ts = 0.0
+        rate_limit_hits = 0
+        throttle_until = 0.0
+        abort_event = threading.Event()
+
+        # Per-thread httpx.Client avoids cross-thread connection pool stalls under high concurrency
+        worker_local = threading.local()
+        created_clients: list[httpx.Client] = []
+        seg_timeout = httpx.Timeout(connect=10.0, read=22.0, write=10.0, pool=12.0)
+
+        def _get_worker_client(force_fresh: bool = False) -> httpx.Client:
+            cli = getattr(worker_local, "client", None)
+            if cli is not None and force_fresh:
+                try:
+                    cli.close()
+                except Exception:
+                    pass
+                cli = None
+                worker_local.client = None
+            if cli is None:
+                cli = httpx.Client(
+                    headers=active_seg_headers,
+                    timeout=seg_timeout,
+                    limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+                    follow_redirects=True,
+                )
+                worker_local.client = cli
+                with lock:
+                    created_clients.append(cli)
+            return cli
+
+        def _check_abort() -> None:
+            check_cancel(cancel_event)
+            if abort_event.is_set():
+                raise TaskCancelled("Таталт зогссон.")
 
         def _report_progress(force: bool = False) -> None:
             nonlocal last_prog_ts, last_log_ts, last_log_pct
@@ -4856,11 +5321,27 @@ def download_hls_video(
                 spd_mb = speed / (1024 * 1024)
                 log(f"   ⏳ {label_mn}: {track_pct}% ({done_count}/{total_segs}) | {mb_now:.1f} MB | {spd_mb:.2f} MB/s")
 
-        def download_segment(idx: int, seg_url: str) -> str:
-            nonlocal done_count, track_bytes, bytes_total_all
-            check_cancel(cancel_event)
+        # Count pre-flight Segment #0 immediately so UI moves right away (1 / 1318!)
+        if os.path.exists(seg0_path) and os.path.getsize(seg0_path) > 64:
+            sz0 = os.path.getsize(seg0_path)
+            done_count = 1
+            track_bytes = sz0
+            bytes_total_all += sz0
+            _report_progress(force=True)
+
+        # Adaptive concurrency semaphore (lets us throttle smoothly if server sends 429/503)
+        active_sem = threading.Semaphore(eff_threads)
+
+        def download_segment(idx: int, seg_item: dict) -> str:
+            nonlocal done_count, track_bytes, bytes_total_all, last_warn_ts, rate_limit_hits, throttle_until
+            _check_abort()
+            seg_url = seg_item["url"]
+            seg_br = seg_item.get("byte_range")
             seg_name = f"seg_{idx:05d}{seg_ext}"
             seg_path = os.path.join(track_dir, seg_name)
+
+            if idx == 0 and os.path.exists(seg_path) and os.path.getsize(seg_path) > 64:
+                return seg_name
 
             if resume and os.path.exists(seg_path) and os.path.getsize(seg_path) > 256:
                 sz = os.path.getsize(seg_path)
@@ -4871,22 +5352,42 @@ def download_hls_video(
                     _report_progress()
                 return seg_name
 
+            req_extra = {}
+            if seg_br:
+                req_extra["Range"] = f"bytes={seg_br[0]}-{seg_br[1]}"
+
             last_err = None
-            for attempt in range(6):
-                check_cancel(cancel_event)
+            for attempt in range(5):
+                _check_abort()
+                # Respect global rate-limit pause if triggered by another worker
+                wait_until = throttle_until
+                now_t = time.time()
+                if wait_until > now_t:
+                    slept_rl = 0.0
+                    gap = min(4.0, wait_until - now_t)
+                    while slept_rl < gap:
+                        _check_abort()
+                        step_s = min(0.2, gap - slept_rl)
+                        time.sleep(step_s)
+                        slept_rl += step_s
+
                 try:
-                    # On retry attempts >= 2 after DNS/connection failures, use a fresh client to avoid stale sockets
-                    if attempt >= 2:
-                        with httpx.Client(
-                            headers=req_headers,
-                            timeout=httpx.Timeout(connect=12.0, read=25.0, write=10.0, pool=15.0),
-                            follow_redirects=True,
-                        ) as fresh_client:
-                            resp = fresh_client.get(seg_url)
-                    else:
-                        resp = client.get(seg_url)
-                    resp.raise_for_status()
-                    data = resp.content
+                    with active_sem:
+                        _check_abort()
+                        w_cli = _get_worker_client(force_fresh=(attempt >= 2))
+                        resp = w_cli.get(seg_url, headers=req_extra)
+                        if resp.status_code in (429, 502, 503, 504):
+                            retry_after = 0.0
+                            try:
+                                retry_after = min(5.0, float(resp.headers.get("retry-after") or 0))
+                            except Exception:
+                                retry_after = 0.0
+                            with lock:
+                                rate_limit_hits += 1
+                                throttle_until = max(throttle_until, time.time() + max(1.2, retry_after))
+                            resp.raise_for_status()
+                        resp.raise_for_status()
+                        data = resp.content
                     if len(data) < 64:
                         raise IOError(f"Segment хэт жижиг ({len(data)} bytes)")
                     tmp_seg = seg_path + ".part"
@@ -4903,27 +5404,61 @@ def download_hls_video(
                     raise
                 except Exception as e:
                     last_err = e
-                    backoff = min(6.0, 0.8 * (attempt + 1))
-                    # Sleep in small chunks so Cancel responds instantly
+                    now_w = time.time()
+                    with lock:
+                        if now_w - last_warn_ts >= 4.0 and not abort_event.is_set():
+                            last_warn_ts = now_w
+                            log(f"⚠️ Сегмент #{idx + 1} дахин оролдож байна ({attempt + 1}/5): {str(e)[:110]}")
+                    backoff = min(5.0, 0.7 * (attempt + 1))
                     slept = 0.0
                     while slept < backoff:
-                        check_cancel(cancel_event)
-                        step_s = min(0.25, backoff - slept)
+                        _check_abort()
+                        step_s = min(0.2, backoff - slept)
                         time.sleep(step_s)
                         slept += step_s
 
             seg_host = urlparse(seg_url).netloc or seg_url[:48]
             raise RuntimeError(f"Сегмент #{idx + 1} ({label_mn}, {seg_host}) татахад алдаа гарлаа: {last_err}")
 
+        # Live 1-second UI heartbeat so elapsed clock & status never look frozen on slow segments
+        hb_stop = threading.Event()
+
+        def _heartbeat():
+            while not hb_stop.wait(1.0):
+                if abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                    break
+                with lock:
+                    if time.time() - last_prog_ts >= 0.9:
+                        _report_progress(force=True)
+
+        hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+        hb_thread.start()
+
         seg_files = [""] * total_segs
-        with ThreadPoolExecutor(max_workers=max(1, int(threads))) as pool:
+        seg_files[0] = f"seg_00000{seg_ext}"
+        pool = ThreadPoolExecutor(max_workers=eff_threads)
+        try:
             futures = {
-                pool.submit(download_segment, i, seg["url"]): i
+                pool.submit(download_segment, i, seg): i
                 for i, seg in enumerate(segments)
+                if i > 0
             }
             for fut in as_completed(futures):
                 i = futures[fut]
                 seg_files[i] = fut.result()
+        except Exception:
+            abort_event.set()
+            raise
+        finally:
+            hb_stop.set()
+            abort_event.set()
+            # Cancel all remaining queued futures immediately (prevents 20-minute hang on error/cancel!)
+            pool.shutdown(wait=False, cancel_futures=True)
+            for cli in created_clients:
+                try:
+                    cli.close()
+                except Exception:
+                    pass
 
         with lock:
             _report_progress(force=True)
@@ -4933,7 +5468,9 @@ def download_hls_video(
         local_m3u8 = os.path.join(track_dir, "local.m3u8")
         m3u8_lines = [
             ln for ln in parsed["headers"]
-            if not ln.startswith("#EXT-X-KEY:") and not ln.startswith("#EXT-X-MAP:")
+            if not ln.startswith("#EXT-X-KEY:")
+            and not ln.startswith("#EXT-X-MAP:")
+            and not ln.startswith("#EXT-X-BYTERANGE:")
         ]
         if not m3u8_lines or not m3u8_lines[0].startswith("#EXTM3U"):
             m3u8_lines.insert(0, "#EXTM3U")
