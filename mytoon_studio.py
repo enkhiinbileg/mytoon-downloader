@@ -27,10 +27,12 @@ if __name__ == "__main__":
             sys.exit(exc.code)
 
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageTk
+
+APP_USER_MODEL_ID = "MYTOON.Studio.App"
 
 try:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("mytoon.studio.unified.v2")
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
 except Exception:
     pass
 
@@ -41,6 +43,171 @@ ctk.set_default_color_theme("blue")
 def resource_path(relative_path: str) -> str:
     base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, relative_path)
+
+
+def _resolve_relaunch_target(ico_path: str) -> tuple[str, str]:
+    """Return (relaunch_cmd, relaunch_icon_res) so pinning to the Windows Taskbar pins MYTOON Studio with its icon."""
+    if getattr(sys, "frozen", False):
+        exe_p = os.path.abspath(sys.executable)
+        return f'"{exe_p}"', f"{exe_p},0"
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    launcher_exe = os.path.join(app_dir, "MYTOON-Studio.exe")
+    if os.path.isfile(launcher_exe):
+        return f'"{launcher_exe}"', f"{launcher_exe},0"
+    py_exe = os.path.abspath(sys.executable)
+    pyw_cand = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+    if os.path.isfile(pyw_cand):
+        py_exe = pyw_cand
+    entry_py = os.path.abspath(__file__)
+    icon_res = f"{os.path.abspath(ico_path)},0" if ico_path and os.path.isfile(ico_path) else f"{py_exe},0"
+    return f'"{py_exe}" "{entry_py}"', icon_res
+
+
+def _set_hwnd_taskbar_properties(hwnd: int, app_id: str, relaunch_cmd: str, display_name: str, icon_res: str) -> bool:
+    """Stamp AppUserModel.ID + Relaunch* onto a top-level HWND via SHGetPropertyStoreForWindow."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        from ctypes import POINTER, Structure, byref, c_ubyte, c_uint64, c_ulong, c_ushort, c_void_p, c_wchar_p, cast
+
+        class GUID(Structure):
+            _fields_ = [
+                ("Data1", c_ulong),
+                ("Data2", c_ushort),
+                ("Data3", c_ushort),
+                ("Data4", c_ubyte * 8),
+            ]
+
+        class PROPERTYKEY(Structure):
+            _fields_ = [("fmtid", GUID), ("pid", c_ulong)]
+
+        class PROPVARIANT(Structure):
+            _fields_ = [
+                ("vt", c_ushort),
+                ("wReserved1", c_ushort),
+                ("wReserved2", c_ushort),
+                ("wReserved3", c_ushort),
+                ("pwszVal", c_wchar_p),
+                ("pad", c_uint64),
+            ]
+
+        def _make_guid(d1: int, d2: int, d3: int, d4: tuple[int, ...]) -> GUID:
+            return GUID(d1, d2, d3, (c_ubyte * 8)(*d4))
+
+        # IID_IPropertyStore = {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
+        iid_propstore = _make_guid(0x886D8EEB, 0x8CF2, 0x4446, (0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99))
+        # System.AppUserModel.* = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}
+        fmtid_aumid = _make_guid(0x9F4C2855, 0x9F79, 0x4B39, (0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3))
+
+        shell32 = ctypes.windll.shell32
+        shell32.SHGetPropertyStoreForWindow.argtypes = [c_void_p, POINTER(GUID), POINTER(c_void_p)]
+        shell32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
+
+        pstore = c_void_p()
+        hr = shell32.SHGetPropertyStoreForWindow(c_void_p(hwnd), byref(iid_propstore), byref(pstore))
+        if hr != 0 or not pstore.value:
+            return False
+
+        vtable = cast(cast(pstore, POINTER(c_void_p)).contents, POINTER(c_void_p))
+        ReleaseFn = ctypes.WINFUNCTYPE(c_ulong, c_void_p)
+        SetValueFn = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))
+        CommitFn = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p)
+
+        fn_release = ReleaseFn(vtable[2])
+        fn_set_value = SetValueFn(vtable[6])
+        fn_commit = CommitFn(vtable[7])
+
+        VT_LPWSTR = 31
+        try:
+            for pid, val in (
+                (5, app_id),        # PKEY_AppUserModel_ID
+                (2, relaunch_cmd),  # PKEY_AppUserModel_RelaunchCommand
+                (4, display_name),  # PKEY_AppUserModel_RelaunchDisplayNameResource
+                (3, icon_res),      # PKEY_AppUserModel_RelaunchIconResource
+            ):
+                if not val:
+                    continue
+                pk = PROPERTYKEY(fmtid_aumid, pid)
+                pv = PROPVARIANT(VT_LPWSTR, 0, 0, 0, val, 0)
+                fn_set_value(pstore, byref(pk), byref(pv))
+            fn_commit(pstore)
+        finally:
+            fn_release(pstore)
+        return True
+    except Exception:
+        return False
+
+
+def apply_windows_app_identity(window, ico_path: Optional[str] = None, png_path: Optional[str] = None) -> None:
+    """Apply crisp multi-size window icon AND Windows Taskbar pinning identity (prevents Python icon on pin)."""
+    ico = ico_path if (ico_path and os.path.isfile(ico_path)) else resource_path("logo.ico")
+    png = png_path if (png_path and os.path.isfile(png_path)) else resource_path("logo.png")
+
+    # 1. Immediate Tk iconbitmap (also marks _iconbitmap_method_called so CustomTkinter won't overwrite it at 200ms!)
+    try:
+        if ico and os.path.isfile(ico):
+            window.iconbitmap(ico)
+            setattr(window, "_iconbitmap_method_called", True)
+    except Exception:
+        pass
+
+    # 2. High-res iconphoto for Alt+Tab & DPI scaling
+    try:
+        if png and os.path.isfile(png):
+            im = Image.open(png).convert("RGBA")
+            im_big = im.resize((64, 64), Image.LANCZOS)
+            photo = ImageTk.PhotoImage(im_big)
+            window._tk_icon_photo = photo
+            window.iconphoto(True, photo)
+    except Exception:
+        pass
+
+    # 3. Apply Win32 WM_SETICON (ICON_BIG + ICON_SMALL) & Taskbar IPropertyStore after window realizes
+    def _apply_native():
+        try:
+            if getattr(window, "_closing", False) or not window.winfo_exists():
+                return
+            if ico and os.path.isfile(ico):
+                try:
+                    window.iconbitmap(ico)
+                except Exception:
+                    pass
+            if os.name != "nt":
+                return
+            user32 = ctypes.windll.user32
+            user32.GetParent.argtypes = [ctypes.c_void_p]
+            user32.GetParent.restype = ctypes.c_void_p
+            raw_id = window.winfo_id()
+            hwnd = user32.GetParent(raw_id) or raw_id
+            if not hwnd:
+                return
+            if ico and os.path.isfile(ico):
+                IMAGE_ICON = 1
+                LR_LOADFROMFILE = 0x0010
+                WM_SETICON = 0x0080
+                user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+                user32.LoadImageW.restype = ctypes.c_void_p
+                user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+                user32.SendMessageW.restype = ctypes.c_void_p
+                h_sm = user32.LoadImageW(None, os.path.abspath(ico), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+                h_lg = user32.LoadImageW(None, os.path.abspath(ico), IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+                if h_sm:
+                    user32.SendMessageW(hwnd, WM_SETICON, 0, h_sm)
+                if h_lg:
+                    user32.SendMessageW(hwnd, WM_SETICON, 1, h_lg)
+                window._win32_hicons = (h_sm, h_lg)
+            relaunch_cmd, icon_res = _resolve_relaunch_target(ico)
+            _set_hwnd_taskbar_properties(hwnd, APP_USER_MODEL_ID, relaunch_cmd, "MYTOON Studio", icon_res)
+        except Exception:
+            pass
+
+    try:
+        aid = window.after(260, _apply_native)
+        after_ids = getattr(window, "_after_ids", None)
+        if isinstance(after_ids, list):
+            after_ids.append(aid)
+    except Exception:
+        pass
 
 
 class StudioLauncher(ctk.CTk):
@@ -87,13 +254,7 @@ class StudioLauncher(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._close_app)
 
     def _load_icon(self):
-        try:
-            ico_path = resource_path("logo.ico")
-            if os.path.exists(ico_path):
-                aid = self.after(120, lambda p=ico_path: self.iconbitmap(p) if self.winfo_exists() and os.path.exists(p) else None)
-                self._after_ids.append(aid)
-        except Exception:
-            pass
+        apply_windows_app_identity(self, ico_path=resource_path("logo.ico"), png_path=resource_path("logo.png"))
 
     def _build_ui(self):
         root = ctk.CTkFrame(self, fg_color="transparent")

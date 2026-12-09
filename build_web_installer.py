@@ -22,6 +22,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(ROOT, "dist")
 INSTALLER_DIR = os.path.join(ROOT, "web_installer")
 CS_SRC = os.path.join(INSTALLER_DIR, "MytoonWebInstaller.cs")
+LAUNCHER_CS_SRC = os.path.join(INSTALLER_DIR, "MytoonLauncher.cs")
 MANIFEST_SRC = os.path.join(INSTALLER_DIR, "app.manifest")
 
 APP_VERSION = "2.0"
@@ -117,6 +118,28 @@ def main() -> None:
         with open(os.path.join(stage_dir, "requirements_ai.txt"), "w", encoding="utf-8") as f:
             f.write(REQUIREMENTS_AI)
 
+        # 1b. Compile native MYTOON-Studio.exe launcher stub (with crisp multi-size logo.ico embedded!)
+        icon_path = os.path.join(ROOT, "logo.ico")
+        if os.path.isfile(LAUNCHER_CS_SRC):
+            launcher_out = os.path.join(stage_dir, "MYTOON-Studio.exe")
+            l_args = [
+                csc_exe,
+                "/nologo",
+                "/target:winexe",
+                "/platform:x64",
+                "/optimize+",
+                "/utf8output",
+                f"/out:{launcher_out}",
+                "/r:System.Windows.Forms.dll",
+            ]
+            if os.path.isfile(icon_path):
+                l_args.append(f"/win32icon:{icon_path}")
+            l_args.append(LAUNCHER_CS_SRC)
+            print("[web-setup] Compiling native MYTOON-Studio.exe launcher stub...")
+            l_res = subprocess.run(l_args, cwd=ROOT)
+            if l_res.returncode != 0:
+                raise SystemExit(f"Launcher csc.exe failed with exit code {l_res.returncode}")
+
         # 2. Pack app-payload.zip
         payload_zip = os.path.join(work_dir, "app-payload.zip")
         zip_directory(stage_dir, payload_zip)
@@ -131,7 +154,6 @@ def main() -> None:
             f.write(cs_text)
 
         out_exe = os.path.join(DIST_DIR, "MYTOON-Studio-WebSetup.exe")
-        icon_path = os.path.join(ROOT, "logo.ico")
         csc_args = [
             csc_exe,
             "/nologo",

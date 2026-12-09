@@ -1914,21 +1914,213 @@ def download_direct_video_file(
     output_path: str,
     referer: Optional[str] = None,
     extra_headers: Optional[dict] = None,
+    threads: int = 12,
     resume: bool = True,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> str:
-    """Stream-download a direct MP4/MKV/WEBM URL with HTTP Range resume and live speed."""
+    """Download a direct MP4/MKV/WEBM URL using parallel HTTP Range chunks (5-10x faster) with automatic single-stream fallback."""
     log = log_cb or (lambda _m: None)
     prog = progress_cb or (lambda _d: None)
     check_cancel(cancel_event)
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     part_path = output_path + ".part"
-    existing_size = os.path.getsize(part_path) if (resume and os.path.exists(part_path)) else 0
+    meta_path = output_path + ".chunks.json"
 
     req_headers = _build_request_headers(url, referer=referer, extra_headers=extra_headers)
+    eff_threads = max(1, min(12, int(threads or 8)))
+
+    # 1. Fast Range capability probe (bytes=0-0) to enable parallel chunked downloading
+    total_size = 0
+    supports_range = False
+    final_url = url
+    if eff_threads > 1:
+        try:
+            probe_h = dict(req_headers)
+            probe_h["Range"] = "bytes=0-0"
+            with httpx.Client(headers=probe_h, timeout=httpx.Timeout(connect=8.0, read=12.0, write=8.0, pool=8.0), follow_redirects=True) as pcli:
+                pr = pcli.get(url)
+            final_url = str(pr.url)
+            if pr.status_code == 206:
+                cr = pr.headers.get("content-range", "")
+                m_tot = re.search(r"/(\d+)$", cr)
+                if m_tot:
+                    total_size = int(m_tot.group(1))
+                    supports_range = total_size >= 4 * 1024 * 1024
+        except Exception:
+            supports_range = False
+
+    # 2. Multi-threaded parallel Range chunk downloader (when server supports 206 & file >= 4 MB)
+    if supports_range and total_size >= 4 * 1024 * 1024:
+        chunk_size = 2 * 1024 * 1024 if total_size < 120 * 1024 * 1024 else 4 * 1024 * 1024
+        chunks: list[tuple[int, int, int]] = []
+        pos = 0
+        idx = 0
+        while pos < total_size:
+            end = min(total_size - 1, pos + chunk_size - 1)
+            chunks.append((idx, pos, end))
+            pos = end + 1
+            idx += 1
+
+        done_chunks: set[int] = set()
+        if resume and os.path.exists(part_path) and os.path.getsize(part_path) == total_size and os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    mdata = json.load(mf)
+                if mdata.get("total_size") == total_size and mdata.get("chunk_size") == chunk_size:
+                    done_chunks = set(int(x) for x in (mdata.get("done") or []))
+            except Exception:
+                done_chunks = set()
+
+        if not done_chunks:
+            with open(part_path, "wb") as f_init:
+                f_init.truncate(total_size)
+
+        already_bytes = sum((e - s + 1) for i, s, e in chunks if i in done_chunks)
+        if already_bytes > 0:
+            log(f"🔄 Олон урсгалт таталтыг үргэлжлүүлж байна ({already_bytes / (1024 * 1024):.1f} / {total_size / (1024 * 1024):.1f} MB, {eff_threads} урсгал)...")
+        else:
+            log(f"⬇️ Шууд видео файл олон урсгалаар татаж эхэллээ ({total_size / (1024 * 1024):.1f} MB, {eff_threads} урсгал)...")
+
+        t_start = time.time()
+        downloaded_session = 0
+        cur_total_bytes = already_bytes
+        lock = threading.Lock()
+        file_lock = threading.Lock()
+        abort_event = threading.Event()
+        last_ui = 0.0
+        worker_local = threading.local()
+        created_clients: list[httpx.Client] = []
+        chunk_timeout = httpx.Timeout(connect=8.0, read=18.0, write=8.0, pool=10.0)
+
+        def _get_cli(force_fresh: bool = False) -> httpx.Client:
+            cli = getattr(worker_local, "client", None)
+            if cli is not None and force_fresh:
+                try:
+                    cli.close()
+                except Exception:
+                    pass
+                cli = None
+                worker_local.client = None
+            if cli is None:
+                cli = httpx.Client(
+                    headers=req_headers,
+                    timeout=chunk_timeout,
+                    limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+                    follow_redirects=True,
+                )
+                worker_local.client = cli
+                with lock:
+                    created_clients.append(cli)
+            return cli
+
+        def _save_meta():
+            try:
+                with open(meta_path, "w", encoding="utf-8") as mf:
+                    json.dump({"total_size": total_size, "chunk_size": chunk_size, "done": sorted(done_chunks)}, mf)
+            except Exception:
+                pass
+
+        def _dl_chunk(ci: int, start_b: int, end_b: int):
+            nonlocal downloaded_session, cur_total_bytes, last_ui
+            expected_len = end_b - start_b + 1
+            last_err = None
+            for attempt in range(5):
+                check_cancel(cancel_event)
+                if abort_event.is_set():
+                    raise TaskCancelled("Таталт зогссон.")
+                try:
+                    cli = _get_cli(force_fresh=(attempt >= 1))
+                    buf = bytearray()
+                    with cli.stream("GET", final_url, headers={"Range": f"bytes={start_b}-{end_b}"}) as resp:
+                        if resp.status_code not in (200, 206):
+                            resp.raise_for_status()
+                        for piece in resp.iter_bytes(chunk_size=131072):
+                            check_cancel(cancel_event)
+                            if abort_event.is_set():
+                                raise TaskCancelled("Таталт зогссон.")
+                            if not piece:
+                                continue
+                            buf.extend(piece)
+                            with lock:
+                                downloaded_session += len(piece)
+                                cur_total_bytes = min(total_size, cur_total_bytes + len(piece))
+                                now = time.time()
+                                if now - last_ui >= 0.15:
+                                    last_ui = now
+                                    elapsed = max(0.1, now - t_start)
+                                    speed = downloaded_session / elapsed
+                                    pct = min(99.0, cur_total_bytes / total_size * 99.0)
+                                    prog({
+                                        "stage": "download",
+                                        "done": int(cur_total_bytes / (1024 * 1024)),
+                                        "total": max(1, int(total_size / (1024 * 1024))),
+                                        "percent": pct,
+                                        "bytes": cur_total_bytes,
+                                        "speed_bps": speed,
+                                    })
+                    if len(buf) != expected_len:
+                        # Roll back overcounted session bytes on short read
+                        with lock:
+                            cur_total_bytes = max(already_bytes, cur_total_bytes - len(buf))
+                        raise IOError(f"Chunk #{ci} incomplete ({len(buf)} != {expected_len})")
+                    with file_lock:
+                        with open(part_path, "r+b") as out_f:
+                            out_f.seek(start_b)
+                            out_f.write(buf)
+                    with lock:
+                        done_chunks.add(ci)
+                        if len(done_chunks) % 4 == 0:
+                            _save_meta()
+                    return
+                except TaskCancelled:
+                    raise
+                except Exception as exc:
+                    last_err = exc
+                    time.sleep(min(4.0, 0.5 * (attempt + 1)))
+            raise RuntimeError(f"Хэсэг #{ci + 1} татахад алдаа гарлаа: {last_err}")
+
+        pending = [(i, s, e) for i, s, e in chunks if i not in done_chunks]
+        pool = ThreadPoolExecutor(max_workers=eff_threads)
+        try:
+            futs = [pool.submit(_dl_chunk, i, s, e) for i, s, e in pending]
+            for fut in as_completed(futs):
+                fut.result()
+        except Exception:
+            abort_event.set()
+            _save_meta()
+            raise
+        finally:
+            abort_event.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            for cli in created_clients:
+                try:
+                    cli.close()
+                except Exception:
+                    pass
+
+        try:
+            if os.path.exists(meta_path):
+                os.remove(meta_path)
+        except Exception:
+            pass
+        os.replace(part_path, output_path)
+        final_bytes = os.path.getsize(output_path)
+        prog({
+            "stage": "done",
+            "done": int(final_bytes / (1024 * 1024)),
+            "total": max(1, int(final_bytes / (1024 * 1024))),
+            "percent": 100.0,
+            "bytes": final_bytes,
+            "speed_bps": 0.0,
+        })
+        log(f"✅ Видео амжилттай татагдлаа: {os.path.basename(output_path)} ({final_bytes / (1024 * 1024):.1f} MB)")
+        return output_path
+
+    # 3. Single-stream fallback (server doesn't support Range or small file)
+    existing_size = os.path.getsize(part_path) if (resume and os.path.exists(part_path)) else 0
     if existing_size > 0:
         req_headers["Range"] = f"bytes={existing_size}-"
         log(f"🔄 Таталтыг үргэлжлүүлж байна ({existing_size / (1024 * 1024):.1f} MB-аас)...")
@@ -1939,9 +2131,8 @@ def download_direct_video_file(
     downloaded_session = 0
 
     with httpx.Client(headers=req_headers, timeout=60.0, follow_redirects=True) as client:
-        with client.stream("GET", url) as resp:
+        with client.stream("GET", final_url) as resp:
             if existing_size > 0 and resp.status_code == 200:
-                # Server ignored Range header; restart from 0
                 existing_size = 0
             resp.raise_for_status()
 
@@ -1951,7 +2142,7 @@ def download_direct_video_file(
 
             with open(part_path, mode) as out_f:
                 last_ui = 0.0
-                for chunk in resp.iter_bytes(chunk_size=131072):
+                for chunk in resp.iter_bytes(chunk_size=524288):
                     check_cancel(cancel_event)
                     if not chunk:
                         continue
@@ -1993,33 +2184,75 @@ def download_hls_subtitle_track(
     extra_headers: Optional[dict] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
-    """Download an HLS WebVTT subtitle playlist or direct VTT/SRT file and convert to SRT."""
+    """Download an HLS WebVTT subtitle playlist or direct VTT/SRT/ASS file and convert to SRT (with header fallback & parallel segments)."""
     log = log_cb or (lambda _m: None)
-    req_headers = _build_request_headers(sub_url, extra_headers=extra_headers)
+    base_headers = _build_request_headers(sub_url, extra_headers=extra_headers)
+    variants = _build_segment_header_variants(sub_url, sub_url, base_headers)
+    timeout_cfg = httpx.Timeout(connect=8.0, read=16.0, write=8.0, pool=10.0)
+
+    def _fetch_text_with_fallback(target_url: str, preferred_hdrs: Optional[dict[str, str]] = None) -> tuple[str, str, dict[str, str]]:
+        cand_list = []
+        if preferred_hdrs is not None:
+            cand_list.append(("preferred", preferred_hdrs))
+        cand_list.extend(variants)
+        last_exc: Optional[Exception] = None
+        for _vname, hdrs in cand_list:
+            for attempt in range(2):
+                try:
+                    with httpx.Client(headers=hdrs, timeout=timeout_cfg, follow_redirects=True) as cli:
+                        r = cli.get(target_url)
+                    if r.status_code == 200 and r.text.strip():
+                        return r.text, str(r.url), hdrs
+                    last_exc = RuntimeError(f"HTTP {r.status_code}")
+                    if r.status_code in (401, 403):
+                        break  # try next header variant immediately
+                except Exception as exc:
+                    last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.4)
+        raise last_exc or RuntimeError("Хадмал татаж чадсангүй")
+
     try:
-        with httpx.Client(headers=req_headers, timeout=20.0, follow_redirects=True) as client:
-            r = client.get(sub_url)
-            r.raise_for_status()
-            txt = r.text
-            chunks: list[str] = []
-            if "#EXTM3U" in txt:
-                seg_urls = [
-                    urljoin(str(r.url), ln.strip())
-                    for ln in txt.splitlines()
-                    if ln.strip() and not ln.strip().startswith("#")
-                ]
-                for su in seg_urls:
-                    rs = client.get(su)
-                    if rs.status_code == 200:
-                        chunks.append(rs.text)
-            else:
-                chunks.append(txt)
+        txt, final_url, good_hdrs = _fetch_text_with_fallback(sub_url)
+        chunks: list[str] = []
+        if "#EXTM3U" in txt:
+            seg_urls = [
+                urljoin(final_url, ln.strip())
+                for ln in txt.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            if seg_urls:
+                def _dl_sub_seg(su: str) -> str:
+                    for attempt in range(3):
+                        try:
+                            with httpx.Client(headers=good_hdrs, timeout=timeout_cfg, follow_redirects=True) as cli:
+                                rs = cli.get(su)
+                            if rs.status_code == 200:
+                                return rs.text
+                            if rs.status_code in (401, 403):
+                                # Try minimal headers fallback
+                                with httpx.Client(headers={"User-Agent": USER_AGENT, "Accept": "*/*"}, timeout=timeout_cfg, follow_redirects=True) as cli2:
+                                    rs2 = cli2.get(su)
+                                if rs2.status_code == 200:
+                                    return rs2.text
+                        except Exception:
+                            pass
+                        time.sleep(0.3 * (attempt + 1))
+                    return ""
+
+                workers = max(1, min(12, len(seg_urls)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    chunks = [t for t in pool.map(_dl_sub_seg, seg_urls) if t]
+        else:
+            chunks.append(txt)
 
         combined = "\n\n".join(chunks)
-        # Strip WEBVTT header & HTML tags, parse into normalized SRT cues
-        combined = re.sub(r"^WEBVTT[^\n]*\n", "", combined, flags=re.I | re.M)
-        combined = re.sub(r"<[^>]+>", "", combined)
-        cues = parse_srt_text(combined)
+        cues, _fmt = parse_any_subtitle_text(combined)
+        if not cues:
+            # Retry after stripping WEBVTT header / tags explicitly
+            cleaned = re.sub(r"^WEBVTT[^\n]*\n", "", combined, flags=re.I | re.M)
+            cleaned = re.sub(r"<[^>]+>", "", cleaned)
+            cues = parse_srt_text(cleaned)
         if not cues:
             return None
         # Deduplicate overlapping cues from VTT segments
@@ -2751,10 +2984,19 @@ class _BrowserMediaCollector:
             if req.failure is not None:
                 return
             resp = req.response()
-            if resp is None or resp.status != 200:
+            if resp is None or resp.status not in (200, 206):
                 return
             u = resp.url
-            if not u.startswith(("http://", "https://")) or _is_junk_xhr_url(u):
+            if not u.startswith(("http://", "https://")) or _is_likely_ad_url(u):
+                return
+            ct = (resp.headers.get("content-type") or "").lower()
+            path_low = (urlparse(u).path or "").lower()
+            u_low = u.lower()
+            is_explicit_sub_or_hls = (
+                any(path_low.endswith(ext) for ext in (".vtt", ".srt", ".ass", ".ssa", ".m3u8"))
+                or any(k in ct for k in ("text/vtt", "subrip", "x-ssa", "x-ass", "ttml", "mpegurl"))
+            )
+            if not is_explicit_sub_or_hls and _is_junk_xhr_url(u):
                 return
             frame_url = ""
             try:
@@ -2763,11 +3005,8 @@ class _BrowserMediaCollector:
                 frame_url = ""
             if frame_url and _is_likely_ad_url(frame_url):
                 return
-            ct = (resp.headers.get("content-type") or "").lower()
             if "event-stream" in ct or "multipart/" in ct:
                 return
-            path_low = (urlparse(u).path or "").lower()
-            u_low = u.lower()
             try:
                 clen = int(resp.headers.get("content-length") or 0)
             except Exception:
@@ -2896,7 +3135,7 @@ class _BrowserMediaCollector:
                 cues, fmt = parse_any_subtitle_text(body)
                 if len(cues) >= 1:
                     srt_text = format_cues_to_srt(cues)
-                    if not self._is_sub_allowed(url=u, srt_text=srt_text, allow_und=False):
+                    if not self._is_sub_allowed(url=u, srt_text=srt_text, allow_und=True):
                         with self.lock:
                             self.seen_sub_urls.add(u)
                             self.skipped_sub_count += 1
@@ -3287,32 +3526,91 @@ class _BrowserMediaCollector:
                         continue
                     try:
                         tracks = fr.evaluate(
-                            """() => {
+                            r"""() => {
                                 const out = [];
+                                const seen = new Set();
+                                const pushTrack = (src, label, lang) => {
+                                    const s = (typeof src === 'string') ? src.trim() : '';
+                                    if (!s || s.startsWith('blob:') || s.startsWith('data:')) return;
+                                    const sl = s.toLowerCase();
+                                    if (/(?:thumb|sprite|preview|storyboard|bif)(?:[._/-]|$)/i.test(sl)) return;
+                                    if (seen.has(s)) return;
+                                    seen.add(s);
+                                    out.push({src: s, label: label || lang || 'Subtitle', lang: lang || ''});
+                                };
+                                // 1. HTML5 <track[src]>
                                 document.querySelectorAll('track[src]').forEach(t => {
-                                    if (t.src) out.push({src: t.src, label: t.label || t.srclang || 'Subtitle', lang: t.srclang || ''});
+                                    if (t.src) pushTrack(t.src, t.label || t.srclang, t.srclang);
                                 });
+                                // 2. video.textTracks
                                 document.querySelectorAll('video').forEach(v => {
                                     if (v.textTracks) {
                                         for (let i = 0; i < v.textTracks.length; i++) {
                                             const tt = v.textTracks[i];
                                             if (tt.id && tt.id.startsWith('http')) {
-                                                out.push({src: tt.id, label: tt.label || tt.language || 'Subtitle', lang: tt.language || ''});
+                                                pushTrack(tt.id, tt.label || tt.language, tt.language);
                                             }
                                         }
                                     }
                                 });
+                                // 3. JWPlayer tracks
                                 if (typeof window.jwplayer === 'function') {
                                     try {
                                         const jw = window.jwplayer();
                                         const item = jw && typeof jw.getPlaylistItem === 'function' ? jw.getPlaylistItem() : null;
                                         if (item && Array.isArray(item.tracks)) {
                                             item.tracks.forEach(t => {
-                                                if (t && t.file) out.push({src: t.file, label: t.label || t.language || 'Subtitle', lang: t.language || t.lang || ''});
+                                                if (t && t.file && (!t.kind || t.kind === 'captions' || t.kind === 'subtitles')) {
+                                                    pushTrack(t.file, t.label || t.language, t.language || t.lang);
+                                                }
+                                            });
+                                        }
+                                        const cfg = jw && typeof jw.getConfig === 'function' ? jw.getConfig() : null;
+                                        if (cfg && Array.isArray(cfg.tracks)) {
+                                            cfg.tracks.forEach(t => {
+                                                if (t && t.file && (!t.kind || t.kind === 'captions' || t.kind === 'subtitles')) {
+                                                    pushTrack(t.file, t.label || t.language, t.language || t.lang);
+                                                }
                                             });
                                         }
                                     } catch (e) {}
                                 }
+                                // 4. Video.js / ArtPlayer / Plyr subtitle tracks
+                                try {
+                                    if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
+                                        window.videojs.getAllPlayers().forEach(p => {
+                                            const rts = typeof p.remoteTextTracks === 'function' ? p.remoteTextTracks() : null;
+                                            if (rts) {
+                                                for (let i = 0; i < rts.length; i++) {
+                                                    const t = rts[i];
+                                                    if (t && t.src) pushTrack(t.src, t.label || t.language, t.language);
+                                                }
+                                            }
+                                        });
+                                    }
+                                } catch (e) {}
+                                // 5. Already-fetched .vtt/.srt/.ass/.ssa in Performance Resource Timing (catches JS-fetched subs in existing tabs!)
+                                try {
+                                    if (window.performance && typeof performance.getEntriesByType === 'function') {
+                                        performance.getEntriesByType('resource').forEach(e => {
+                                            const n = (e && e.name) ? String(e.name) : '';
+                                            const nl = n.toLowerCase();
+                                            if (/\.(?:vtt|srt|ass|ssa)(?:\?|$)/i.test(nl)) {
+                                                pushTrack(n, '', '');
+                                            }
+                                        });
+                                    }
+                                } catch (e) {}
+                                // 6. Inline <script> subtitle URLs
+                                try {
+                                    const reSub = /https?:\/\/[^\s"'<>\\]+?\.(?:vtt|srt|ass|ssa)(?:\?[^\s"'<>\\]*)?/gi;
+                                    document.querySelectorAll('script:not([src])').forEach(sc => {
+                                        const txt = (sc.textContent || '').replace(/\\\//g, '/');
+                                        if (!txt || txt.length > 300000) return;
+                                        let m;
+                                        while ((m = reSub.exec(txt)) !== null) pushTrack(m[0], '', '');
+                                    });
+                                } catch (e) {}
                                 return out;
                             }"""
                         )
@@ -3328,7 +3626,7 @@ class _BrowserMediaCollector:
                                 continue
                             tr_label = tr.get("label") or ""
                             tr_lang = tr.get("lang") or ""
-                            # Skip unwanted subtitle languages BEFORE fetching over HTTP!
+                            # Skip explicitly unwanted subtitle languages BEFORE fetching over HTTP!
                             if not self._is_sub_allowed(label=tr_label, url=tu, lang_code=tr_lang, allow_und=True):
                                 with self.lock:
                                     self.seen_sub_urls.add(tu)
@@ -3339,15 +3637,51 @@ class _BrowserMediaCollector:
                                 req_h = _build_request_headers(
                                     tu, referer=fr.url or self.last_page_url, profile_dir=self.profile_dir
                                 )
-                                r_sub = httpx.get(
-                                    tu, headers=req_h, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True
-                                )
-                                if r_sub.status_code == 200:
-                                    cues, fmt = parse_any_subtitle_text(r_sub.text)
+                                sub_body = ""
+                                for _vn, vh in _build_segment_header_variants(tu, fr.url or self.last_page_url, req_h)[:3]:
+                                    try:
+                                        r_sub = httpx.get(
+                                            tu, headers=vh, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True
+                                        )
+                                        if r_sub.status_code == 200 and r_sub.text.strip():
+                                            sub_body = r_sub.text
+                                            req_h = vh
+                                            break
+                                        if r_sub.status_code not in (401, 403):
+                                            break
+                                    except Exception:
+                                        continue
+                                # Fallback: fetch via Chrome's own session inside the player frame (Cloudflare/cookie-gated subs)
+                                if not sub_body and not _is_skippable_frame(fr):
+                                    try:
+                                        sub_body = fr.evaluate(
+                                            """async (u) => {
+                                                const ctrl = new AbortController();
+                                                const t = setTimeout(() => ctrl.abort(), 3800);
+                                                try {
+                                                    const work = (async () => {
+                                                        const r = await fetch(u, {credentials: 'include', signal: ctrl.signal});
+                                                        if (!r.ok) return '';
+                                                        return (await r.text()).slice(0, 1500000);
+                                                    })();
+                                                    const guard = new Promise(res => setTimeout(() => res(''), 4200));
+                                                    return await Promise.race([work, guard]);
+                                                } catch (e) { return ''; } finally { clearTimeout(t); }
+                                            }""",
+                                            tu,
+                                        ) or ""
+                                    except Exception:
+                                        sub_body = ""
+                                if sub_body:
+                                    if "#xywh=" in sub_body[:2000] or ".jpg" in sub_body[:1200] or ".webp" in sub_body[:1200]:
+                                        with self.lock:
+                                            self.seen_sub_urls.add(tu)
+                                        continue
+                                    cues, fmt = parse_any_subtitle_text(sub_body)
                                     if len(cues) >= 1:
                                         srt_text = format_cues_to_srt(cues)
                                         if not self._is_sub_allowed(
-                                            label=tr_label, url=tu, srt_text=srt_text, lang_code=tr_lang, allow_und=False
+                                            label=tr_label, url=tu, srt_text=srt_text, lang_code=tr_lang, allow_und=True
                                         ):
                                             with self.lock:
                                                 self.seen_sub_urls.add(tu)
@@ -4797,9 +5131,32 @@ def extract_ytdlp_info(
         qualities = [{"label": "Best", "height": 1080, "width": 0, "url": url, "locked": False}]
 
     subs = sorted(set(list((data.get("subtitles") or {}).keys()) + list((data.get("automatic_captions") or {}).keys())))
+    extractor_name = (data.get("extractor_key") or data.get("extractor") or "").strip().lower()
+
+    # If yt-dlp generic extractor returned an HLS manifest_url without surfacing #EXT-X-MEDIA subtitles, parse them directly!
+    hls_sub_tracks: list[dict] = []
+    if not subs:
+        manifest_urls = []
+        for f in (data.get("formats") or []):
+            mu = (f.get("manifest_url") or "").strip()
+            if mu and mu not in manifest_urls:
+                manifest_urls.append(mu)
+        for mu in manifest_urls[:2]:
+            try:
+                mh = _build_request_headers(mu, referer=referer or url, extra_headers=extra_headers, profile_dir=profile_dir)
+                mr = httpx.get(mu, headers=mh, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True)
+                if mr.status_code == 200 and "#EXT-X-MEDIA:" in mr.text and "SUBTITLES" in mr.text.upper():
+                    parsed_m = _parse_hls_master_tracks(mr.text, str(mr.url))
+                    if parsed_m.get("subtitle_tracks"):
+                        hls_sub_tracks.extend(parsed_m["subtitle_tracks"])
+                        subs = [f"{t['name']} ({t['lang']})" for t in hls_sub_tracks]
+                        break
+            except Exception:
+                continue
 
     return {
         "site": urlparse(url).netloc or "yt-dlp",
+        "extractor": extractor_name,
         "url": url,
         "slug": sanitize_filename(data.get("id") or data.get("title") or "video"),
         "title": data.get("title") or "Video",
@@ -4807,11 +5164,47 @@ def extract_ytdlp_info(
         "duration": float(data.get("duration") or 0.0),
         "qualities": qualities,
         "native_subtitles": subs,
+        "hls_subtitle_tracks": hls_sub_tracks,
         "m3u8_cache": {},
         "extra_headers": extra_headers or {},
         "referer": referer or "",
         "has_hardcoded_subs_likely": False,
     }
+
+
+_BROWSER_PREFERRED_HOST_HINTS = (
+    "hentaihaven.", "hentaimama.", "hentaicity.", "hentai.tv", "hentaistream.",
+    "muchohentai.", "hstream.", "aniwave.", "hianime.", "9anime.", "gogoanime.",
+    "miruro.", "animepahe.", "hanime1.",
+)
+
+_YTDLP_DEDICATED_HOST_HINTS = (
+    "youtube.com", "youtu.be", "vimeo.com", "twitch.tv", "tiktok.com",
+    "twitter.com", "x.com", "bilibili.com", "dailymotion.com", "facebook.com",
+    "instagram.com", "reddit.com", "soundcloud.com", "nicovideo.jp",
+)
+
+
+def _should_prefer_chrome_sniff(url: str, profile_dir: Optional[str] = None) -> bool:
+    """Return True for iframe/HLS streaming sites where Chrome session captures soft SRTs & faster HLS than yt-dlp generic."""
+    host = (urlparse(url).netloc or "").lower()
+    if not host or any(h in host for h in _YTDLP_DEDICATED_HOST_HINTS):
+        return False
+    if any(h in host for h in _BROWSER_PREFERRED_HOST_HINTS):
+        return True
+    # If the user already has this exact URL (or same streaming site) open in MYTOON's Chrome, sniff it directly!
+    try:
+        tabs = list_chrome_open_tabs(profile_dir)
+        norm_u = _norm_compare_url(url)
+        for t in tabs:
+            tu = t.get("url") or ""
+            if _norm_compare_url(tu) == norm_u:
+                return True
+            if (urlparse(tu).netloc or "").lower() == host:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def extract_video_info(
@@ -4876,17 +5269,25 @@ def extract_video_info(
             pass
 
     log = log_cb or (lambda _m: None)
-    if prefer_chrome and sync_playwright is not None:
-        return auto_sniff_with_chrome(
-            url,
-            profile_dir=profile_dir,
-            allowed_sub_langs=allowed_sub_langs,
-            wait_seconds=12,
-            cancel_event=cancel_event,
-            log_cb=log_cb,
-        )
+    use_chrome_first = (prefer_chrome or _should_prefer_chrome_sniff(url, profile_dir=profile_dir)) and sync_playwright is not None
+    if use_chrome_first:
+        try:
+            return auto_sniff_with_chrome(
+                url,
+                profile_dir=profile_dir,
+                allowed_sub_langs=allowed_sub_langs,
+                wait_seconds=12,
+                cancel_event=cancel_event,
+                log_cb=log_cb,
+            )
+        except TaskCancelled:
+            raise
+        except Exception as chrome_err:
+            if prefer_chrome:
+                raise
+            log(f"⚠️ Chrome session-оор шалгаж чадсангүй ({chrome_err}), yt-dlp-ээр оролдож байна...")
     try:
-        return extract_ytdlp_info(
+        yt_info = extract_ytdlp_info(
             url,
             referer=eff_referer,
             extra_headers=merged_headers,
@@ -4894,6 +5295,33 @@ def extract_video_info(
             cancel_event=cancel_event,
             log_cb=log_cb,
         )
+        # If yt-dlp only used its 'generic' HTML scraper and missed soft subtitles or duration, upgrade via Chrome!
+        if (
+            sync_playwright is not None
+            and yt_info.get("extractor") == "generic"
+            and (not yt_info.get("native_subtitles") or float(yt_info.get("duration") or 0.0) <= 0.0)
+        ):
+            log("🔎 Сайтын тоглуулагчаас бэлэн хадмал (SRT) болон чанаруудыг бүрэн авахаар Chrome session ашиглаж байна...")
+            try:
+                chrome_info = auto_sniff_with_chrome(
+                    url,
+                    profile_dir=profile_dir,
+                    allowed_sub_langs=allowed_sub_langs,
+                    wait_seconds=12,
+                    cancel_event=cancel_event,
+                    log_cb=log_cb,
+                )
+                if chrome_info and (
+                    chrome_info.get("captured_subtitles")
+                    or chrome_info.get("hls_subtitle_tracks")
+                    or chrome_info.get("qualities")
+                ):
+                    return chrome_info
+            except TaskCancelled:
+                raise
+            except Exception as upg_err:
+                log(f"⚠️ Chrome нэмэлт шалгалт алгаслаа ({upg_err}) — yt-dlp үр дүнгээр үргэлжлүүлнэ.")
+        return yt_info
     except TaskCancelled:
         raise
     except Exception as ytdlp_err:
@@ -5124,7 +5552,7 @@ def download_hls_video(
             has_map = True
 
         total_segs = len(segments)
-        eff_threads = max(1, min(16, int(threads)))
+        eff_threads = max(1, min(24, int(threads)))
         seg0 = segments[0]
         seg0_host = urlparse(seg0["url"]).netloc or seg0["url"][:48]
         has_byterange = any(s.get("byte_range") for s in segments)
@@ -5198,8 +5626,8 @@ def download_hls_video(
                             log(f"⚠️ 1-р сегмент ({seg0_host}) {probe_err} — өөр header хувилбараар туршиж байна...")
                         # For 429/503, pause briefly, cap concurrency, and retry SAME headers once before trying next variant
                         if pr.status_code in (429, 502, 503, 504):
-                            eff_threads = min(eff_threads, 4)
-                            time.sleep(1.5)
+                            eff_threads = min(eff_threads, 8)
+                            time.sleep(1.2)
                             with httpx.Client(headers=call_hdrs, timeout=probe_timeout, follow_redirects=True) as probe_cli2:
                                 pr2 = probe_cli2.get(seg0["url"])
                             if pr2.status_code in (200, 206) and len(pr2.content) >= 64:
@@ -5222,8 +5650,8 @@ def download_hls_video(
                     if any(k in probe_err.lower() for k in ("timed out", "timeout", "getaddrinfo", "connecterror")):
                         if v_idx >= 1:
                             break
-                        eff_threads = min(eff_threads, 6)
-                        time.sleep(1.0)
+                        eff_threads = min(eff_threads, 8)
+                        time.sleep(0.8)
 
             if not probe_ok:
                 err_low = (probe_err or "").lower()
@@ -5267,7 +5695,7 @@ def download_hls_video(
         # Per-thread httpx.Client avoids cross-thread connection pool stalls under high concurrency
         worker_local = threading.local()
         created_clients: list[httpx.Client] = []
-        seg_timeout = httpx.Timeout(connect=10.0, read=22.0, write=10.0, pool=12.0)
+        seg_timeout = httpx.Timeout(connect=6.0, read=12.0, write=8.0, pool=10.0)
 
         def _get_worker_client(force_fresh: bool = False) -> httpx.Client:
             cli = getattr(worker_local, "client", None)
@@ -5374,7 +5802,7 @@ def download_hls_video(
                 try:
                     with active_sem:
                         _check_abort()
-                        w_cli = _get_worker_client(force_fresh=(attempt >= 2))
+                        w_cli = _get_worker_client(force_fresh=(attempt >= 1))
                         resp = w_cli.get(seg_url, headers=req_extra)
                         if resp.status_code in (429, 502, 503, 504):
                             retry_after = 0.0
@@ -5390,10 +5818,8 @@ def download_hls_video(
                         data = resp.content
                     if len(data) < 64:
                         raise IOError(f"Segment хэт жижиг ({len(data)} bytes)")
-                    tmp_seg = seg_path + ".part"
-                    with open(tmp_seg, "wb") as sf:
+                    with open(seg_path, "wb") as sf:
                         sf.write(data)
-                    os.replace(tmp_seg, seg_path)
                     with lock:
                         done_count += 1
                         track_bytes += len(data)
@@ -5703,6 +6129,7 @@ def download_ytdlp_video(
     referer: Optional[str] = None,
     extra_headers: Optional[dict] = None,
     profile_dir: Optional[str] = None,
+    threads: int = 12,
     cancel_event: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
@@ -5723,10 +6150,15 @@ def download_ytdlp_video(
         if quality_height
         else "bestvideo+bestaudio/best"
     )
+    conc_frags = max(4, min(16, int(threads or 12)))
     cmd = [
         *ytdlp_cmd,
         "--no-playlist",
         "--newline",
+        "--concurrent-fragments", str(conc_frags),
+        "--http-chunk-size", "10M",
+        "--retries", "5",
+        "--fragment-retries", "5",
         "-f", fmt,
         "--merge-output-format", "mp4",
         "-o", out_tmpl,
@@ -5797,9 +6229,31 @@ def download_ytdlp_video(
             raise RuntimeError("Татсан видео файл олдсонгүй.")
         mp4_path = vids[0]
 
+    # Collect .srt files AND convert any .vtt/.ass/.ssa subtitles yt-dlp left unconverted
     srt_files = sorted(glob.glob(os.path.join(output_dir, f"{safe_base}*.srt")))
-    if allowed_sub_langs:
-        kept_srts: list[str] = []
+    extra_sub_files = []
+    for ext_pat in ("*.vtt", "*.ass", "*.ssa"):
+        extra_sub_files.extend(glob.glob(os.path.join(output_dir, f"{safe_base}{ext_pat}")))
+    for esp in sorted(extra_sub_files):
+        cand_srt = os.path.splitext(esp)[0] + ".srt"
+        if os.path.exists(cand_srt):
+            continue
+        try:
+            with open(esp, "r", encoding="utf-8", errors="replace") as sf:
+                cues, _fmt = parse_any_subtitle_text(sf.read())
+            if cues:
+                write_srt_file(cues, cand_srt)
+                srt_files.append(cand_srt)
+                try:
+                    os.remove(esp)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    srt_files = sorted(set(srt_files))
+
+    if allowed_sub_langs and srt_files:
+        classified: list[tuple[str, str]] = []
         for sp in srt_files:
             # yt-dlp names subtitles like "<base>.en.srt" or "<base>.ja-JP.srt"
             rel = os.path.basename(sp)
@@ -5812,7 +6266,13 @@ def download_ytdlp_video(
             except Exception:
                 pass
             lang = detect_subtitle_language(lang_code=tail_code, url=rel, srt_text=raw_txt)
-            if lang in allowed_sub_langs:
+            classified.append((sp, lang))
+
+        has_explicit = any(lang in allowed_sub_langs for _, lang in classified)
+        kept_srts: list[str] = []
+        for sp, lang in classified:
+            keep = (lang in allowed_sub_langs) or (not has_explicit and lang == "und")
+            if keep:
                 kept_srts.append(sp)
             else:
                 try:
@@ -5922,11 +6382,13 @@ def extract_embedded_subtitles_filtered(
                 eff_lang = "und"
 
         if allowed_langs and eff_lang not in allowed_langs:
-            try:
-                os.remove(tmp_srt)
-            except Exception:
-                pass
-            continue
+            # Keep unknown-language ('und') embedded track if no explicit allowed match was found yet
+            if not (eff_lang == "und" and not extracted):
+                try:
+                    os.remove(tmp_srt)
+                except Exception:
+                    pass
+                continue
 
         if allowed_langs and eff_lang in extracted_langs:
             try:

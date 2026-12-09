@@ -25,9 +25,9 @@ from PIL import Image
 
 import video_core as core
 
-# Fix Taskbar Icon for Windows
+# Fix Taskbar Icon for Windows (consistent unified AppUserModelID across MYTOON Studio)
 try:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("mytoon.video.studio.v1")
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MYTOON.Studio.App")
 except Exception:
     pass
 
@@ -43,7 +43,7 @@ DEFAULT_SETTINGS = {
     "save_path": os.path.join(os.path.expanduser("~"), "Downloads", "MYTOON-Video"),
     "mode": "Видео + SRT",
     "quality": "1080p",
-    "threads": "8",
+    "threads": "16",
     "srt_lang": "Англи / Япон (EN/JA)",
     "srt_method": "Whisper AI",
     "whisper_mode": "Япон дуу → Англи SRT",
@@ -331,8 +331,12 @@ class VideoDownloaderGUI(ctk.CTk):
             if os.path.exists(logo_path):
                 logo_img = Image.open(logo_path)
                 ico_path = resource_path("logo.ico")
-                if os.path.exists(ico_path):
-                    self.after(200, lambda p=ico_path: self.iconbitmap(p) if not self._closing and self.winfo_exists() and os.path.exists(p) else None)
+                try:
+                    import mytoon_studio as _ms
+                    _ms.apply_windows_app_identity(self, ico_path=ico_path, png_path=logo_path)
+                except Exception:
+                    if os.path.exists(ico_path):
+                        self.after(260, lambda p=ico_path: self.iconbitmap(p) if not self._closing and self.winfo_exists() and os.path.exists(p) else None)
                 ctk_logo = ctk.CTkImage(light_image=logo_img, dark_image=logo_img, size=(54, 34))
                 ctk.CTkLabel(brand, image=ctk_logo, text="").grid(row=0, column=0, rowspan=2, padx=(0, 10), sticky="w")
             else:
@@ -475,13 +479,14 @@ class VideoDownloaderGUI(ctk.CTk):
         self.quality_menu.grid(row=1, column=0, sticky="ew")
 
         self.threads_combo = ctk.CTkSegmentedButton(
-            qt_row, values=["4", "8", "12", "16"], height=32, corner_radius=8,
+            qt_row, values=["4", "8", "12", "16", "24"], height=32, corner_radius=8,
             fg_color="#090B10", selected_color=self.SURFACE_HOVER, selected_hover_color="#2C354D",
             unselected_color="#090B10", unselected_hover_color="#141824",
-            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            font=ctk.CTkFont(family="Consolas", size=10, weight="bold"),
             command=lambda _v: self.save_settings(),
         )
-        self.threads_combo.set(str(self.settings.get("threads", "8")))
+        saved_thr = str(self.settings.get("threads", "16"))
+        self.threads_combo.set(saved_thr if saved_thr in ("4", "8", "12", "16", "24") else "16")
         self.threads_combo.grid(row=1, column=1, padx=(8, 0), sticky="ew")
 
         ctk.CTkLabel(
@@ -586,13 +591,14 @@ class VideoDownloaderGUI(ctk.CTk):
         ).grid(row=2, column=0, padx=12, pady=(0, 4), sticky="w")
 
         self.srt_method_combo = ctk.CTkSegmentedButton(
-            srt_card, values=["Whisper AI", "Video OCR", "Хоёулаа"], height=32, corner_radius=8,
+            srt_card, values=["Whisper AI", "Video OCR", "Хоёулаа", "AI-гүй"], height=32, corner_radius=8,
             fg_color="#090B10", selected_color=self.SURFACE_HOVER, selected_hover_color="#2C354D",
             unselected_color="#090B10", unselected_hover_color=self.SURFACE,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
             command=self._on_srt_method_changed,
         )
-        self.srt_method_combo.set(self.settings.get("srt_method", "Whisper AI"))
+        saved_method = self.settings.get("srt_method", "Whisper AI")
+        self.srt_method_combo.set(saved_method if saved_method in ("Whisper AI", "Video OCR", "Хоёулаа", "AI-гүй") else "Whisper AI")
         self.srt_method_combo.grid(row=3, column=0, padx=12, pady=(0, 8), sticky="ew")
 
         # Whisper sub-panel
@@ -1363,15 +1369,21 @@ class VideoDownloaderGUI(ctk.CTk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _handle_task_finished(self, *, title: str, summary: str, out_dir: Optional[str], is_error: bool = False):
-        if self.notify_complete_var.get():
-            core.send_windows_notification(
-                title,
-                summary,
-                icon_path=resource_path("logo.ico"),
-            )
+        if getattr(self, "_closing", False):
+            return
+        notify_on = bool(self.settings.get("notify_complete", True))
+        if notify_on:
+            try:
+                core.send_windows_notification(
+                    title,
+                    summary,
+                    icon_path=resource_path("logo.ico"),
+                )
+            except Exception:
+                pass
         if is_error:
             return
-        action = self.post_action_menu.get() if hasattr(self, "post_action_menu") else "Юу ч хийхгүй"
+        action = str(self.settings.get("post_action") or "Юу ч хийхгүй")
         if action == "Хавтас нээх" and out_dir and os.path.isdir(out_dir):
             self.after(200, lambda d=out_dir: os.startfile(d) if os.path.isdir(d) else None)
         elif action == "Компьютер унтуулах (Sleep)":
@@ -3222,6 +3234,7 @@ class VideoDownloaderGUI(ctk.CTk):
                             target_mp4,
                             referer=eff_referer or None,
                             extra_headers=req_hdrs,
+                            threads=threads,
                             resume=do_resume,
                             cancel_event=self.cancel_event,
                             progress_cb=on_dl_prog,
@@ -3239,6 +3252,7 @@ class VideoDownloaderGUI(ctk.CTk):
                             referer=eff_referer or None,
                             extra_headers=req_hdrs,
                             profile_dir=BROWSER_PROFILE_DIR,
+                            threads=threads,
                             cancel_event=self.cancel_event,
                             progress_cb=on_dl_prog,
                             log_cb=self.log,
@@ -3298,7 +3312,7 @@ class VideoDownloaderGUI(ctk.CTk):
                                             cap_lang = core.detect_subtitle_language(srt_text=sf.read(6000))
                                     except Exception:
                                         cap_lang = "und"
-                                if allowed_sub_langs and cap_lang not in allowed_sub_langs:
+                                if allowed_sub_langs and cap_lang != "und" and cap_lang not in allowed_sub_langs:
                                     try:
                                         os.remove(got)
                                     except Exception:
@@ -3309,7 +3323,7 @@ class VideoDownloaderGUI(ctk.CTk):
                                 shutil.move(got, dst_srt)
                                 produced_srts.append(dst_srt)
                         elif cap.get("srt_text"):
-                            if allowed_sub_langs and cap_lang not in allowed_sub_langs:
+                            if allowed_sub_langs and cap_lang != "und" and cap_lang not in allowed_sub_langs:
                                 continue
                             dst_srt = _alloc_srt_path(cap_lang, lbl_slug, len(caps))
                             with open(dst_srt, "w", encoding="utf-8") as sf:
@@ -3352,7 +3366,7 @@ class VideoDownloaderGUI(ctk.CTk):
                                         t_lang = core.detect_subtitle_language(srt_text=sf.read(6000))
                                 except Exception:
                                     t_lang = "und"
-                            if allowed_sub_langs and t_lang not in allowed_sub_langs:
+                            if allowed_sub_langs and t_lang != "und" and t_lang not in allowed_sub_langs:
                                 try:
                                     os.remove(got)
                                 except Exception:
@@ -3384,6 +3398,25 @@ class VideoDownloaderGUI(ctk.CTk):
                     )
                     if found_embs:
                         produced_srts.extend(found_embs)
+
+                # 2b-2. If a matching .srt ALREADY exists on disk in out_dir (e.g. Resume or already present), reuse it instead of running Whisper AI!
+                if not produced_srts and do_resume and os.path.isdir(out_dir):
+                    existing_on_disk = []
+                    for fn in sorted(os.listdir(out_dir)):
+                        if not fn.lower().endswith(".srt"):
+                            continue
+                        fp = os.path.join(out_dir, fn)
+                        if os.path.getsize(fp) <= 20:
+                            continue
+                        base_no_ext = os.path.splitext(fn)[0].lower()
+                        stem_low = stem.lower()
+                        if base_no_ext == stem_low or base_no_ext.startswith(stem_low + ".") or base_no_ext.startswith(stem_low + "_"):
+                            existing_on_disk.append(fp)
+                    if existing_on_disk:
+                        produced_srts.extend(existing_on_disk)
+                        self.log(
+                            f"⏭️ Хавтсанд бэлэн SRT аль хэдийн байна ({', '.join(os.path.basename(x) for x in existing_on_disk)}) — Whisper AI алгаслаа."
+                        )
 
                 # Show preview for ready-made / extracted SRTs
                 if produced_srts and os.path.exists(produced_srts[0]):

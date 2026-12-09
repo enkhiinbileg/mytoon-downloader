@@ -24,9 +24,9 @@ try:
 except ImportError:
     sync_playwright = None
 
-# Fix Taskbar Icon for Windows
+# Fix Taskbar Icon for Windows (consistent unified AppUserModelID across MYTOON Studio)
 try:
-    myappid = 'mytoon.downloader.pro.v1'
+    myappid = 'MYTOON.Studio.App'
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 except Exception:
     pass
@@ -175,8 +175,12 @@ class WebtoonDownloaderGUI(ctk.CTk):
                 if not os.path.exists(ico_path):
                     ico_path = os.path.join(APP_DATA_DIR, "logo.ico")
                     if not os.path.exists(ico_path):
-                        logo_img_data.save(ico_path, format="ICO", sizes=[(32, 32), (64, 64)])
-                self.after(200, lambda p=ico_path: self.iconbitmap(p) if not self._closing and self.winfo_exists() and os.path.exists(p) else None)
+                        logo_img_data.save(ico_path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+                try:
+                    import mytoon_studio as _ms
+                    _ms.apply_windows_app_identity(self, ico_path=ico_path, png_path=logo_path)
+                except Exception:
+                    self.after(260, lambda p=ico_path: self.iconbitmap(p) if not self._closing and self.winfo_exists() and os.path.exists(p) else None)
                 logo_image = ctk.CTkImage(light_image=logo_img_data, dark_image=logo_img_data, size=(68, 42))
                 self.logo_label = ctk.CTkLabel(self.brand_frame, image=logo_image, text="")
                 self.logo_label.grid(row=0, column=0, rowspan=2, padx=(0, 12), sticky="w")
