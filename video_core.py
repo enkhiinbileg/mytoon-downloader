@@ -3028,6 +3028,8 @@ class _BrowserMediaCollector:
         self.last_page_title = ""
         self.last_page_url = initial_url
         self.last_poster_url = ""
+        self.player_video_duration: float = 0.0
+        self._logged_dur_mismatch: bool = False
 
     @staticmethod
     def extract_req_headers(resp) -> dict[str, str]:
@@ -3092,13 +3094,29 @@ class _BrowserMediaCollector:
                 return True
         return False
 
+    def _is_duration_match(self, hd: float) -> bool:
+        """Check whether an HLS duration (sec) matches the page's live <video>.duration or subtitle timeline."""
+        if hd <= 0.0:
+            return True
+        if self.player_video_duration >= 60.0:
+            tol = max(25.0, self.player_video_duration * 0.04)
+            return abs(hd - self.player_video_duration) <= tol
+        expected = self._subtitle_expected_duration()
+        if expected >= 300.0:
+            return (expected * 0.45) <= hd <= (expected * 1.35)
+        return True
+
     def _has_matching_episode_video(self) -> bool:
         expected = self._subtitle_expected_duration()
         for h in self.captured_hls:
             hd = float(h.get("duration") or 0.0)
             from_sub = bool(h.get("frame_url") and h.get("frame_url") in self.sub_frame_urls)
+            if self.player_video_duration >= 60.0:
+                if hd > 0.0 and self._is_duration_match(hd):
+                    return True
+                continue
             if expected >= 300.0:
-                if hd >= expected * 0.45:
+                if hd > 0.0 and self._is_duration_match(hd):
                     return True
                 if hd <= 0.0 and from_sub:
                     return True
@@ -3156,7 +3174,15 @@ class _BrowserMediaCollector:
         dur_tag = f" ({format_duration(dur)})" if dur > 0 else ""
         kind_txt = f"Master HLS{dur_tag}" if is_master else f"HLS ({format_duration(dur)})"
         prefix = f"{source_tag} " if source_tag else ""
-        self.log(f"✅ {prefix}Видео урсгал барилаа: {kind_txt}")
+        if dur > 0 and self.player_video_duration >= 60.0 and not self._is_duration_match(dur):
+            if not self._logged_dur_mismatch:
+                self._logged_dur_mismatch = True
+                self.log(
+                    f"⚠️ Баригдсан урсгал ({format_duration(dur)}) энэ ангийн видеотой "
+                    f"({format_duration(self.player_video_duration)}) зөрж байна — зөв урсгал хайж байна..."
+                )
+        else:
+            self.log(f"✅ {prefix}Видео урсгал барилаа: {kind_txt}")
         self.on_found({"kind": "video", "item": item})
         return True
 
@@ -3619,53 +3645,71 @@ class _BrowserMediaCollector:
                     if _is_skippable_frame(fr):
                         continue
                     try:
-                        candidates = fr.evaluate(
+                        scan_res = fr.evaluate(
                             r"""() => {
-                                const urls = [];
-                                const add = (u) => {
-                                    if (typeof u === 'string' && u.trim() && !u.startsWith('blob:') && !u.startsWith('data:')) {
-                                        urls.push(u.trim());
-                                    }
+                                const items = [];
+                                const seen = new Set();
+                                let maxVideoDur = 0;
+                                const add = (u, tier) => {
+                                    if (typeof u !== 'string') return;
+                                    const s = u.trim();
+                                    if (!s || s.startsWith('blob:') || s.startsWith('data:')) return;
+                                    if (seen.has(s)) return;
+                                    seen.add(s);
+                                    items.push([tier, s]);
                                 };
-                                // 1. HTML5 <video> and <source>
+                                // 1. HTML5 <video> and <source> (+ capture real live <video>.duration for mismatch guard!)
                                 document.querySelectorAll('video').forEach(v => {
-                                    add(v.currentSrc);
-                                    add(v.src);
-                                    v.querySelectorAll('source').forEach(s => add(s.src));
+                                    try {
+                                        if (typeof v.duration === 'number' && isFinite(v.duration) && v.duration > maxVideoDur) {
+                                            maxVideoDur = v.duration;
+                                        }
+                                    } catch (e) {}
+                                    add(v.currentSrc, 0);
+                                    add(v.src, 0);
+                                    v.querySelectorAll('source').forEach(s => add(s.src, 0));
                                 });
-                                document.querySelectorAll('source[src]').forEach(s => add(s.src));
+                                document.querySelectorAll('source[src]').forEach(s => add(s.src, 0));
 
-                                // 2. JWPlayer API
+                                // 2. JWPlayer API (Tier 0 - active player state)
                                 if (typeof window.jwplayer === 'function') {
                                     try {
                                         const jw = window.jwplayer();
+                                        if (jw && typeof jw.getDuration === 'function') {
+                                            const jd = Number(jw.getDuration());
+                                            if (isFinite(jd) && jd > maxVideoDur) maxVideoDur = jd;
+                                        }
                                         const item = jw && typeof jw.getPlaylistItem === 'function' ? jw.getPlaylistItem() : null;
                                         if (item) {
-                                            add(item.file);
-                                            if (Array.isArray(item.sources)) item.sources.forEach(s => add(s && (s.file || s.src)));
+                                            add(item.file, 0);
+                                            if (Array.isArray(item.sources)) item.sources.forEach(s => add(s && (s.file || s.src), 0));
                                         }
                                         const cfg = jw && typeof jw.getConfig === 'function' ? jw.getConfig() : null;
                                         if (cfg) {
-                                            add(cfg.file);
-                                            if (Array.isArray(cfg.sources)) cfg.sources.forEach(s => add(s && (s.file || s.src)));
+                                            add(cfg.file, 0);
+                                            if (Array.isArray(cfg.sources)) cfg.sources.forEach(s => add(s && (s.file || s.src), 0));
                                             if (Array.isArray(cfg.playlist)) {
                                                 cfg.playlist.forEach(p => {
                                                     if (!p) return;
-                                                    add(p.file);
-                                                    if (Array.isArray(p.sources)) p.sources.forEach(s => add(s && (s.file || s.src)));
+                                                    add(p.file, 0);
+                                                    if (Array.isArray(p.sources)) p.sources.forEach(s => add(s && (s.file || s.src), 0));
                                                 });
                                             }
                                         }
                                     } catch (e) {}
                                 }
 
-                                // 3. Video.js / Plyr / ArtPlayer / Hls.js globals
+                                // 3. Video.js / Plyr / ArtPlayer / Hls.js globals (Tier 0)
                                 try {
                                     if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
                                         window.videojs.getAllPlayers().forEach(p => {
-                                            if (typeof p.currentSrc === 'function') add(p.currentSrc());
+                                            if (typeof p.duration === 'function') {
+                                                const vd = Number(p.duration());
+                                                if (isFinite(vd) && vd > maxVideoDur) maxVideoDur = vd;
+                                            }
+                                            if (typeof p.currentSrc === 'function') add(p.currentSrc(), 0);
                                             if (typeof p.currentSources === 'function') {
-                                                (p.currentSources() || []).forEach(s => add(s && s.src));
+                                                (p.currentSources() || []).forEach(s => add(s && s.src, 0));
                                             }
                                         });
                                     }
@@ -3674,22 +3718,27 @@ class _BrowserMediaCollector:
                                     ['hls', 'player', 'plyr', 'art', 'dp', 'playerInstance'].forEach(k => {
                                         const obj = window[k];
                                         if (!obj || typeof obj !== 'object') return;
-                                        add(obj.url);
-                                        add(obj.src);
-                                        add(obj.source);
-                                        if (obj.media) add(obj.media.currentSrc || obj.media.src);
-                                        if (obj.video) add(obj.video.currentSrc || obj.video.src);
+                                        if (typeof obj.duration === 'number' && isFinite(obj.duration) && obj.duration > maxVideoDur) {
+                                            maxVideoDur = obj.duration;
+                                        }
+                                        add(obj.url, 0);
+                                        add(obj.src, 0);
+                                        add(obj.source, 0);
+                                        if (obj.media) add(obj.media.currentSrc || obj.media.src, 0);
+                                        if (obj.video) add(obj.video.currentSrc || obj.video.src, 0);
                                     });
                                 } catch (e) {}
 
-                                // 4. Performance Resource Timing entries (catches already-fetched m3u8/mp4/obfuscated manifests in existing Chrome tab!)
+                                // 4. Performance Resource Timing entries in REVERSE order (NEWEST FIRST so stale SPA/previous-episode manifests never win!)
                                 try {
                                     if (window.performance && typeof performance.getEntriesByType === 'function') {
                                         const junkRe = /(?:\/cdn-cgi\/|\/wp-json\/|\/wp-admin\/|analytics|collect|beacon|heartbeat|telemetry|pixel|track(?:er|ing)?\b|histats|statcounter|disqus|sentry|doubleclick|googlesyndication|googletagmanager|popads|exoclick|juicyads|tsyndicate|trafficjunky|adserver|recaptcha|turnstile|socket\.io)/i;
-                                        performance.getEntriesByType('resource').forEach(e => {
+                                        const entries = performance.getEntriesByType('resource') || [];
+                                        for (let i = entries.length - 1; i >= 0; i--) {
+                                            const e = entries[i];
                                             const n = (e && e.name) ? String(e.name) : '';
                                             const nl = n.toLowerCase();
-                                            if (!nl || junkRe.test(nl)) return;
+                                            if (!nl || junkRe.test(nl)) continue;
                                             const itype = (e && e.initiatorType) ? String(e.initiatorType).toLowerCase() : '';
                                             const skipExt = /\.(?:ts|m4s|vtt|srt|ass|js|css|svg|woff2?|ico|png|jpe?g|webp|gif)(?:\?|$)/i.test(nl);
                                             if (
@@ -3700,13 +3749,13 @@ class _BrowserMediaCollector:
                                                 itype === 'video' ||
                                                 ((itype === 'xmlhttprequest' || itype === 'fetch') && !skipExt)
                                             ) {
-                                                add(n);
+                                                add(n, 1);
                                             }
-                                        });
+                                        }
                                     }
                                 } catch (e) {}
 
-                                // 5. Inline <script> player configs (m3u8 / mp4 / file:"...")
+                                // 5. Inline <script> player configs (Tier 2 - fallback only)
                                 try {
                                     const reMedia = /https?:\/\/[^\s"'<>\\]+?(?:\.m3u8|\.mp4|\.webm|\/hls\/[^\s"'<>\\]+)(?:\?[^\s"'<>\\]*)?/gi;
                                     const reFile = /\b(?:file|src|source|hlsUrl|videoUrl)\s*[:=]\s*["'](https?:\/\/[^"'\s<>]+)["']/gi;
@@ -3714,33 +3763,45 @@ class _BrowserMediaCollector:
                                         const txt = (sc.textContent || '').replace(/\\\//g, '/');
                                         if (!txt || txt.length > 300000) return;
                                         let m;
-                                        while ((m = reMedia.exec(txt)) !== null) add(m[0]);
-                                        while ((m = reFile.exec(txt)) !== null) add(m[1]);
+                                        while ((m = reMedia.exec(txt)) !== null) add(m[0], 2);
+                                        while ((m = reFile.exec(txt)) !== null) add(m[1], 2);
                                     });
                                 } catch (e) {}
 
-                                return Array.from(new Set(urls));
+                                return { items, maxVideoDur };
                             }"""
                         )
+                        if isinstance(scan_res, dict):
+                            v_dur = float(scan_res.get("maxVideoDur") or 0.0)
+                            if v_dur >= 30.0:
+                                in_sub_fr = (fr.url or "") in self.sub_frame_urls
+                                if in_sub_fr or self.player_video_duration < 30.0:
+                                    self.player_video_duration = v_dur
+                            candidates = scan_res.get("items") or []
+                        else:
+                            candidates = []
                         fr_ref = fr.url or self.last_page_url
-                        def _cand_prio(u_str: str) -> int:
+                        def _cand_prio(pair) -> tuple[int, int]:
+                            tier, u_str = pair[0], pair[1]
                             ul = u_str.lower()
                             if ".m3u8" in ul or "/hls/" in ul:
-                                return 0
-                            if ".mp4" in ul or ".webm" in ul or ".mkv" in ul:
-                                return 1
-                            if any(k in ul for k in ("master", "playlist", "manifest", "stream", ".txt")):
-                                return 2
-                            return 3
-                        sorted_cands = sorted((candidates or []), key=_cand_prio)
+                                ep = 0
+                            elif ".mp4" in ul or ".webm" in ul or ".mkv" in ul:
+                                ep = 1
+                            elif any(k in ul for k in ("master", "playlist", "manifest", "stream", ".txt")):
+                                ep = 2
+                            else:
+                                ep = 3
+                            return (int(tier), ep)
+                        sorted_cands = sorted(candidates, key=_cand_prio)
                         probed = 0
-                        for raw_u in sorted_cands:
+                        for _tier, raw_u in sorted_cands:
                             check_cancel(cancel_event)
                             if self._has_matching_episode_video():
                                 return
                             if deadline is not None and time.monotonic() > deadline:
                                 return
-                            if probed >= 8:
+                            if probed >= 10:
                                 break
                             vu = urljoin(fr_ref, raw_u)
                             if _is_junk_xhr_url(vu):
@@ -4059,6 +4120,10 @@ class _BrowserMediaCollector:
             from_sub = 1 if (h.get("frame_url") and h.get("frame_url") in self.sub_frame_urls) else 0
             dur_ok = 1 if (expected_dur < 300.0 or hd >= expected_dur * 0.45) else 0
             not_audio_only = 0 if (not h.get("is_master") and _is_audio_only_hls_url(h.get("url", ""))) else 1
+            if self.player_video_duration >= 60.0 and hd > 0.0:
+                matches_player = 1 if self._is_duration_match(hd) else 0
+                closeness = -abs(hd - self.player_video_duration)
+                return (not_audio_only, matches_player, from_sub, 1 if h.get("is_master") else 0, round(closeness, 1), hd)
             # Bucket duration to 30s so a Master HLS and its own child media playlist tie on duration and Master wins
             dur_bucket = int(hd // 30)
             return (not_audio_only, dur_ok, from_sub, dur_bucket, 1 if h.get("is_master") else 0, hd)
@@ -4415,14 +4480,29 @@ def auto_sniff_with_chrome(
             wd_thread.start()
 
             try:
-                # 1. If open Chrome ALREADY has this exact episode open, inspect it first!
+                # 1. If open Chrome ALREADY has this exact episode open, inspect it first — UNLESS multiple tabs from
+                #    the same site are open (prevents cookie-bound player servers from serving another tab's video!).
                 existing_matches = []
+                same_host_tabs = []
                 if is_cdp:
                     norm_target = _norm_compare_url(target_url)
-                    existing_matches = [
-                        pg for pg in ctx.pages
-                        if not pg.is_closed() and _norm_compare_url(pg.url) == norm_target
-                    ]
+                    target_host = (urlparse(target_url).netloc or "").lower()
+                    for pg in ctx.pages:
+                        if pg.is_closed():
+                            continue
+                        pg_u = pg.url or ""
+                        if target_host and (urlparse(pg_u).netloc or "").lower() == target_host:
+                            same_host_tabs.append(pg)
+                        if _norm_compare_url(pg_u) == norm_target:
+                            existing_matches.append(pg)
+
+                skip_stale_multi_tab = bool(existing_matches and len(same_host_tabs) > 1)
+                if skip_stale_multi_tab:
+                    log(
+                        f"🔄 Энэ сайтын өөр таб Chrome дээр нээлттэй байгаа ({len(same_host_tabs)} таб) тул "
+                        f"өмнөх видеотой холилдохоос сэргийлж шинэ цэвэр таб дээр шалгаж байна..."
+                    )
+                    existing_matches = []
 
                 if existing_matches:
                     ex_pg = existing_matches[-1]
@@ -4456,6 +4536,13 @@ def auto_sniff_with_chrome(
                 # 2. If full-length video still not captured (or no open matching tab), open a fresh temp tab & listen from load start
                 need_fresh_tab = (not existing_matches) or (not collector._has_matching_episode_video() and not is_gated)
                 if need_fresh_tab and time.monotonic() <= soft_deadline:
+                    # Drop any mismatched/stale video URLs captured from an existing tab before opening a fresh clean tab
+                    if existing_matches and collector.captured_hls and not collector._has_matching_episode_video():
+                        with collector.lock:
+                            collector.captured_hls.clear()
+                            collector.seen_hls_urls.clear()
+                            collector.seen_probed_media_urls.clear()
+                            collector._logged_dur_mismatch = False
                     check_cancel(cancel_event)
                     before_ids = _cdp_list_target_ids(cdp_url) if is_cdp else set()
                     temp_page = ctx.new_page() if is_cdp else (ctx.pages[0] if ctx.pages else ctx.new_page())
@@ -5828,6 +5915,32 @@ def download_hls_video(
         segments = parsed["segments"]
         if not segments:
             raise RuntimeError(f"HLS playlist ({label_mn}) дотор сегмент олдсонгүй.")
+
+        # Guard Resume cache against cross-video segment collisions (e.g. different episode sharing 'Episode 01_720p')
+        _tp = urlparse(track_url)
+        _sig_obj = {
+            "host_path": f"{(_tp.netloc or '').lower()}{_tp.path or ''}",
+            "total_segs": len(segments),
+            "seg0_path": (urlparse(segments[0]["url"]).path or "") if segments else "",
+        }
+        _meta_file = os.path.join(track_dir, ".track_meta.json")
+        if resume and os.path.isdir(track_dir):
+            _prev_sig = None
+            if os.path.isfile(_meta_file):
+                try:
+                    with open(_meta_file, "r", encoding="utf-8") as mf:
+                        _prev_sig = json.load(mf)
+                except Exception:
+                    _prev_sig = None
+            has_old_segs = any(fn.startswith("seg_") for fn in os.listdir(track_dir))
+            if has_old_segs and _prev_sig != _sig_obj:
+                shutil.rmtree(track_dir, ignore_errors=True)
+                os.makedirs(track_dir, exist_ok=True)
+        try:
+            with open(_meta_file, "w", encoding="utf-8") as mf:
+                json.dump(_sig_obj, mf)
+        except Exception:
+            pass
 
         local_key_line = None
         if parsed["key"]:

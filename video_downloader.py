@@ -2550,6 +2550,8 @@ class VideoDownloaderGUI(ctk.CTk):
             return
 
         self.local_video_path = None
+        self.verified_info = None
+        self._verified_at = 0.0
         self._hide_error_banner()
         self.cancel_event.clear()
         self._set_busy(True)
@@ -3093,7 +3095,7 @@ class VideoDownloaderGUI(ctk.CTk):
         srt_lang_choice = opts["srt_lang_choice"]
         allowed_sub_langs = opts["allowed_sub_langs"]
         ytdlp_sub_langs = opts["ytdlp_sub_langs"]
-        pick_most_subs = bool(opts.get("pick_most_subs"))
+        pick_most_subs = bool(opts.get("pick_most_subs")) and not allowed_sub_langs
         translate_to = opts.get("translate_to")
         resume_req_langs = {translate_to} if translate_to else allowed_sub_langs
         srt_method = opts["srt_method"]
@@ -3165,7 +3167,12 @@ class VideoDownloaderGUI(ctk.CTk):
                 self.log(f"🎬 Локал видео ашиглаж байна: {os.path.basename(video_path)}")
             else:
                 info = pre_info
-                if not info or (info.get("url") != parsed_url and info.get("site") != "browser-capture"):
+                info_url_mismatch = bool(
+                    info
+                    and parsed_url
+                    and core._norm_compare_url(info.get("url") or "") != core._norm_compare_url(parsed_url)
+                )
+                if not info or info_url_mismatch:
                     self.set_state("checking")
                     self.after(0, lambda: self.metric_stage.configure(text=f"{batch_prefix}Шалгаж байна"))
                     self.set_progress(5.0, f"{batch_prefix}Видеоны мэдээлэл татаж байна...")
