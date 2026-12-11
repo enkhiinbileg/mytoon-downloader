@@ -44,7 +44,7 @@ DEFAULT_SETTINGS = {
     "mode": "Видео + SRT",
     "quality": "1080p",
     "threads": "16",
-    "srt_lang": "Англи / Япон (EN/JA)",
+    "srt_lang": "Хамгийн их хадмалтай (Авто)",
     "srt_method": "Whisper AI",
     "whisper_mode": "Япон дуу → Англи SRT",
     "whisper_model": "small",
@@ -66,21 +66,59 @@ POST_ACTIONS = [
 ]
 
 SUB_LANG_MODES = {
+    "Хамгийн их хадмалтай (Авто)": {
+        "allowed": None,
+        "ytdlp": "all",
+        "pick_most": True,
+        "translate_to": None,
+    },
+    "Хамгийн их → Испани (ES)": {
+        "allowed": None,
+        "ytdlp": "all",
+        "pick_most": True,
+        "translate_to": "es",
+    },
+    "Хамгийн их → Англи (EN)": {
+        "allowed": None,
+        "ytdlp": "all",
+        "pick_most": True,
+        "translate_to": "en",
+    },
+    "Зөвхөн Испани (ES)": {
+        "allowed": {"es"},
+        "ytdlp": "es,es-.*,es_.*,spa,esp",
+        "pick_most": False,
+        "translate_to": None,
+    },
+    "Испани / Англи (ES/EN)": {
+        "allowed": {"es", "en"},
+        "ytdlp": "es,es-.*,es_.*,spa,esp,en,en-.*,en_.*,eng",
+        "pick_most": False,
+        "translate_to": None,
+    },
     "Англи / Япон (EN/JA)": {
         "allowed": {"en", "ja"},
         "ytdlp": "en,en-.*,en_.*,eng,ja,ja-.*,ja_.*,jpn",
+        "pick_most": False,
+        "translate_to": None,
     },
     "Зөвхөн Англи (EN)": {
         "allowed": {"en"},
         "ytdlp": "en,en-.*,en_.*,eng",
+        "pick_most": False,
+        "translate_to": None,
     },
     "Зөвхөн Япон (JA)": {
         "allowed": {"ja"},
         "ytdlp": "ja,ja-.*,ja_.*,jpn",
+        "pick_most": False,
+        "translate_to": None,
     },
     "Бүх хэл": {
         "allowed": None,
-        "ytdlp": "en,en-.*,en_.*,eng,ja,ja-.*,ja_.*,jpn,mn,mn-.*",
+        "ytdlp": "all",
+        "pick_most": False,
+        "translate_to": None,
     },
 }
 
@@ -88,6 +126,7 @@ WHISPER_MODES = {
     "Япон дуу → Англи SRT": ("ja", "translate"),
     "Япон дуу → Япон SRT": ("ja", "transcribe"),
     "Англи дуу → Англи SRT": ("en", "transcribe"),
+    "Испани дуу → Испани SRT": ("es", "transcribe"),
     "Автомат → Англи SRT": ("auto", "translate"),
     "Автомат хэл (Transcribe)": ("auto", "transcribe"),
 }
@@ -572,9 +611,9 @@ class VideoDownloaderGUI(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=self.TEXT_MUTED,
         ).grid(row=0, column=0, padx=12, pady=(12, 6), sticky="w")
 
-        saved_srt_lang = self.settings.get("srt_lang", "Англи / Япон (EN/JA)")
+        saved_srt_lang = self.settings.get("srt_lang", DEFAULT_SETTINGS["srt_lang"])
         if saved_srt_lang not in SUB_LANG_MODES:
-            saved_srt_lang = "Англи / Япон (EN/JA)"
+            saved_srt_lang = DEFAULT_SETTINGS["srt_lang"]
         self.srt_lang_menu = ctk.CTkOptionMenu(
             srt_card, values=list(SUB_LANG_MODES.keys()), height=32, corner_radius=8,
             fg_color="#090B10", button_color=self.SURFACE, button_hover_color=self.SURFACE_HOVER,
@@ -1647,10 +1686,37 @@ class VideoDownloaderGUI(ctk.CTk):
                     command=lambda d=out_dir: os.startfile(d) if os.path.isdir(d) else None,
                 ).pack(side="left")
 
-    def _get_srt_lang_config(self) -> tuple[str, Optional[set[str]], str]:
+    def _get_srt_lang_full_config(self) -> tuple[str, dict]:
         choice = self.srt_lang_menu.get()
-        cfg = SUB_LANG_MODES.get(choice, SUB_LANG_MODES["Англи / Япон (EN/JA)"])
+        cfg = SUB_LANG_MODES.get(choice, SUB_LANG_MODES[DEFAULT_SETTINGS["srt_lang"]])
+        return choice, cfg
+
+    def _get_srt_lang_config(self) -> tuple[str, Optional[set[str]], str]:
+        choice, cfg = self._get_srt_lang_full_config()
         return choice, cfg["allowed"], cfg["ytdlp"]
+
+    def _pick_preview_cap(self, caps: list[dict], allowed_sub_langs: Optional[set[str]], pick_most: bool = False, preferred_lang: Optional[str] = None) -> Optional[dict]:
+        if not caps:
+            return None
+        if pick_most:
+            scored = []
+            for c in caps:
+                txt = c.get("srt_text") or ""
+                sc = core.score_subtitle_text(txt) if txt else {"meaningful_cues": int(c.get("cues_count") or 0), "cues_count": int(c.get("cues_count") or 0), "norm_chars": 0, "last_end": 0.0}
+                lang = core.detect_subtitle_language(
+                    label=c.get("label") or "",
+                    url=c.get("url") or "",
+                    srt_text=txt[:4000],
+                    lang_code=c.get("lang") or "",
+                )
+                d = dict(c)
+                d["_lang"] = lang
+                d["score"] = sc
+                scored.append(d)
+            winner, _ = core.pick_best_scored_subtitle(scored, preferred_lang=preferred_lang)
+            return winner or caps[0]
+        filtered_caps = core.filter_subtitles_by_lang(caps, allowed_sub_langs)
+        return filtered_caps[0] if filtered_caps else caps[0]
 
     def _on_srt_lang_changed(self, value: str):
         if value == "Зөвхөн Япон (JA)":
@@ -1924,9 +1990,13 @@ class VideoDownloaderGUI(ctk.CTk):
         self.after(0, _sync_ui)
         self._apply_verified_info(info)
 
-        lang_choice, allowed_sub_langs, _ = self._get_srt_lang_config()
-        filtered_caps = core.filter_subtitles_by_lang(caps, allowed_sub_langs)
-        preview_cap = filtered_caps[0] if filtered_caps else (caps[0] if caps else None)
+        lang_choice, cfg_sub = self._get_srt_lang_full_config()
+        preview_cap = self._pick_preview_cap(
+            caps,
+            cfg_sub["allowed"],
+            pick_most=bool(cfg_sub.get("pick_most")),
+            preferred_lang=cfg_sub.get("translate_to"),
+        )
 
         if preview_cap and preview_cap.get("srt_text"):
             preview_cues = core.parse_srt_text(preview_cap["srt_text"])
@@ -2255,7 +2325,10 @@ class VideoDownloaderGUI(ctk.CTk):
                 self.metric_size_cues.configure(text=f"{s_n} хадмал"),
             ))
 
-        _, allowed_sub_langs, _ = self._get_srt_lang_config()
+        _, cfg_sub = self._get_srt_lang_full_config()
+        allowed_sub_langs = cfg_sub["allowed"]
+        pick_most_subs = bool(cfg_sub.get("pick_most"))
+        translate_to_lang = cfg_sub.get("translate_to")
         do_translate_mn = bool(self.translate_mn_var.get())
 
         def worker():
@@ -2285,8 +2358,9 @@ class VideoDownloaderGUI(ctk.CTk):
 
                 # Preview first matching captured SRT immediately!
                 caps = info.get("captured_subtitles") or []
-                filtered_caps = core.filter_subtitles_by_lang(caps, allowed_sub_langs)
-                preview_cap = filtered_caps[0] if filtered_caps else (caps[0] if caps else None)
+                preview_cap = self._pick_preview_cap(
+                    caps, allowed_sub_langs, pick_most=pick_most_subs, preferred_lang=translate_to_lang
+                )
                 if preview_cap and preview_cap.get("srt_text"):
                     preview_cues = core.parse_srt_text(preview_cap["srt_text"])
                     self.clear_srt_preview(
@@ -2482,7 +2556,10 @@ class VideoDownloaderGUI(ctk.CTk):
         self.set_state("checking")
         self.set_progress(15.0, "Видеоны мэдээлэл болон чанаруудыг шалгаж байна...")
 
-        _, allowed_sub_langs, _ = self._get_srt_lang_config()
+        _, cfg_sub = self._get_srt_lang_full_config()
+        allowed_sub_langs = cfg_sub["allowed"]
+        pick_most_subs = bool(cfg_sub.get("pick_most"))
+        translate_to_lang = cfg_sub.get("translate_to")
         do_translate_mn = bool(self.translate_mn_var.get())
 
         def worker():
@@ -2502,8 +2579,9 @@ class VideoDownloaderGUI(ctk.CTk):
                 self.parsed_extra_headers = dict(info.get("extra_headers") or extra_headers or {})
                 self._apply_verified_info(info)
                 caps = info.get("captured_subtitles") or []
-                filtered_caps = core.filter_subtitles_by_lang(caps, allowed_sub_langs)
-                preview_cap = filtered_caps[0] if filtered_caps else (caps[0] if caps else None)
+                preview_cap = self._pick_preview_cap(
+                    caps, allowed_sub_langs, pick_most=pick_most_subs, preferred_lang=translate_to_lang
+                )
                 if preview_cap and preview_cap.get("srt_text"):
                     preview_cues = core.parse_srt_text(preview_cap["srt_text"])
                     self.clear_srt_preview(
@@ -2664,15 +2742,17 @@ class VideoDownloaderGUI(ctk.CTk):
     # Full Series Discovery & Batch Episode Downloader
     # ------------------------------------------------------------------
     def _collect_pipeline_options(self) -> dict:
-        srt_lang_choice, allowed_sub_langs, ytdlp_sub_langs = self._get_srt_lang_config()
+        srt_lang_choice, cfg_sub = self._get_srt_lang_full_config()
         return {
             "base_out_dir": self.path_entry.get().strip() or DEFAULT_SETTINGS["save_path"],
             "mode": self.mode_combo.get(),  # "Видео + SRT" | "Зөвхөн Видео" | "Зөвхөн SRT"
             "selected_quality": self.quality_menu.get(),
             "threads": int(self.threads_combo.get() or "8"),
             "srt_lang_choice": srt_lang_choice,
-            "allowed_sub_langs": allowed_sub_langs,
-            "ytdlp_sub_langs": ytdlp_sub_langs,
+            "allowed_sub_langs": cfg_sub["allowed"],
+            "ytdlp_sub_langs": cfg_sub["ytdlp"],
+            "pick_most_subs": bool(cfg_sub.get("pick_most")),
+            "translate_to": cfg_sub.get("translate_to"),
             "srt_method": self.srt_method_combo.get(),
             "whisper_mode": self.whisper_mode_menu.get(),
             "whisper_model": self.whisper_model_menu.get(),
@@ -3013,6 +3093,9 @@ class VideoDownloaderGUI(ctk.CTk):
         srt_lang_choice = opts["srt_lang_choice"]
         allowed_sub_langs = opts["allowed_sub_langs"]
         ytdlp_sub_langs = opts["ytdlp_sub_langs"]
+        pick_most_subs = bool(opts.get("pick_most_subs"))
+        translate_to = opts.get("translate_to")
+        resume_req_langs = {translate_to} if translate_to else allowed_sub_langs
         srt_method = opts["srt_method"]
         whisper_mode = opts["whisper_mode"]
         whisper_model = opts["whisper_model"]
@@ -3053,11 +3136,18 @@ class VideoDownloaderGUI(ctk.CTk):
                         and not f.endswith(".muxing.mp4")
                         and os.path.getsize(os.path.join(cand_dir, f)) > 50_000
                     ]
-                    ex_srts = [
-                        f for f in os.listdir(cand_dir)
-                        if f.lower().endswith(".srt")
-                        and os.path.getsize(os.path.join(cand_dir, f)) > 20
-                    ]
+                    ex_srts = []
+                    for f in os.listdir(cand_dir):
+                        if not f.lower().endswith(".srt"):
+                            continue
+                        fp_ex = os.path.join(cand_dir, f)
+                        if os.path.getsize(fp_ex) <= 20:
+                            continue
+                        if resume_req_langs:
+                            det_ex = core.detect_subtitle_language(url=f)
+                            if det_ex != "und" and det_ex not in resume_req_langs:
+                                continue
+                        ex_srts.append(f)
                     need_vid = mode in ("Видео + SRT", "Зөвхөн Видео")
                     need_srt = mode in ("Видео + SRT", "Зөвхөн SRT")
                     if (not need_vid or ex_vids) and (not need_srt or ex_srts):
@@ -3110,11 +3200,12 @@ class VideoDownloaderGUI(ctk.CTk):
                 is_srt_only = mode == "Зөвхөн SRT"
 
                 # FAST PATH: If site already gave matching ready-made subtitles and user only wants SRT, skip downloading video!
+                fast_langs = (allowed_sub_langs | {"en", "ja"}) if allowed_sub_langs == {"es"} else allowed_sub_langs
                 matching_caps = core.filter_subtitles_by_lang(
-                    info.get("captured_subtitles") or [], allowed_sub_langs, keep_und_if_none=False
+                    info.get("captured_subtitles") or [], fast_langs, keep_und_if_none=False
                 )
                 matching_hls_subs = core.filter_subtitles_by_lang(
-                    info.get("hls_subtitle_tracks") or [], allowed_sub_langs, keep_und_if_none=False
+                    info.get("hls_subtitle_tracks") or [], fast_langs, keep_und_if_none=False
                 )
                 has_ready_subs = bool(matching_caps or matching_hls_subs)
                 skip_video_download = (
@@ -3249,6 +3340,8 @@ class VideoDownloaderGUI(ctk.CTk):
                             download_subs=(mode != "Зөвхөн Видео"),
                             sub_langs=ytdlp_sub_langs,
                             allowed_sub_langs=allowed_sub_langs,
+                            pick_most=pick_most_subs,
+                            preferred_sub_lang=translate_to,
                             referer=eff_referer or None,
                             extra_headers=req_hdrs,
                             profile_dir=BROWSER_PROFILE_DIR,
@@ -3283,8 +3376,31 @@ class VideoDownloaderGUI(ctk.CTk):
                     used_srt_paths.add(cand)
                     return cand
 
+                # 2a-0 / 2a-1 (Auto-Most mode): compare ALL captured + HLS subtitle tracks across every language and keep the single richest one!
+                if pick_most_subs and info and (info.get("captured_subtitles") or info.get("hls_subtitle_tracks")):
+                    req_hdrs = info.get("extra_headers") or extra_headers
+                    winner_sub, _ranked_subs = core.select_richest_subtitle_candidate(
+                        captured_subtitles=info.get("captured_subtitles"),
+                        hls_subtitle_tracks=info.get("hls_subtitle_tracks"),
+                        extra_headers=req_hdrs,
+                        preferred_lang=translate_to,
+                        cancel_event=self.cancel_event,
+                        log_cb=self.log,
+                    )
+                    if winner_sub and winner_sub.get("srt_text"):
+                        w_lang = winner_sub.get("_lang") or "und"
+                        w_slug = core.sanitize_filename(winner_sub.get("label") or w_lang or "sub")
+                        dst_srt = _alloc_srt_path(w_lang, w_slug, 1)
+                        with open(dst_srt, "w", encoding="utf-8") as sf:
+                            sf.write(winner_sub["srt_text"])
+                        produced_srts.append(dst_srt)
+                        self.log(
+                            f"✅ Хамгийн их хадмалтай SRT хадгалагдлаа ({w_lang.upper()}): "
+                            f"{os.path.basename(dst_srt)} ({winner_sub.get('cues_count', 0)} мөр)"
+                        )
+
                 # 2a-0. Direct / Browser-captured ready-made subtitles from site (filtered by selected language)!
-                if info and info.get("captured_subtitles"):
+                if not produced_srts and not pick_most_subs and info and info.get("captured_subtitles"):
                     raw_caps = info["captured_subtitles"]
                     caps = core.filter_subtitles_by_lang(
                         raw_caps, allowed_sub_langs, keep_und_if_none=True
@@ -3303,7 +3419,7 @@ class VideoDownloaderGUI(ctk.CTk):
                                 f"hls_sub_{os.getpid()}_{idx_c}_{int(time.time() * 1000)}.srt",
                             )
                             got = core.download_hls_subtitle_track(
-                                cap["url"], tmp_dst, extra_headers=cap.get("headers"), log_cb=self.log
+                                cap["url"], tmp_dst, extra_headers=cap.get("headers"), cancel_event=self.cancel_event, log_cb=self.log
                             )
                             if got and os.path.exists(got):
                                 if cap_lang == "und":
@@ -3335,7 +3451,7 @@ class VideoDownloaderGUI(ctk.CTk):
                             )
 
                 # 2a-1. HLS Master Playlist #EXT-X-MEDIA:TYPE=SUBTITLES tracks
-                if not produced_srts and info and info.get("hls_subtitle_tracks"):
+                if not produced_srts and not pick_most_subs and info and info.get("hls_subtitle_tracks"):
                     req_hdrs = info.get("extra_headers") or extra_headers
                     raw_hls_subs = info["hls_subtitle_tracks"]
                     hls_subs = core.filter_subtitles_by_lang(
@@ -3357,6 +3473,7 @@ class VideoDownloaderGUI(ctk.CTk):
                             sub_track["url"],
                             tmp_dst,
                             extra_headers=req_hdrs,
+                            cancel_event=self.cancel_event,
                             log_cb=self.log,
                         )
                         if got and os.path.exists(got):
@@ -3387,13 +3504,15 @@ class VideoDownloaderGUI(ctk.CTk):
                         produced_srts.append(dst)
                         self.log(f"✅ Сайтаас бэлэн SRT татлаа: {os.path.basename(dst)}")
 
-                # 2b. Check embedded soft subtitle tracks inside container (filtered by language)
+                # 2b. Check embedded soft subtitle tracks inside container (filtered by language or richest track)
                 if not produced_srts and video_path:
                     found_embs = core.extract_embedded_subtitles_filtered(
                         video_path,
                         out_dir,
                         stem,
                         allowed_langs=allowed_sub_langs,
+                        pick_most=pick_most_subs,
+                        preferred_lang=translate_to,
                         log_cb=self.log,
                     )
                     if found_embs:
@@ -3411,12 +3530,134 @@ class VideoDownloaderGUI(ctk.CTk):
                         base_no_ext = os.path.splitext(fn)[0].lower()
                         stem_low = stem.lower()
                         if base_no_ext == stem_low or base_no_ext.startswith(stem_low + ".") or base_no_ext.startswith(stem_low + "_"):
+                            if resume_req_langs:
+                                det_disk = core.detect_subtitle_language(url=fn)
+                                if det_disk == "und":
+                                    try:
+                                        with open(fp, "r", encoding="utf-8", errors="replace") as sf_d:
+                                            det_disk = core.detect_subtitle_language(srt_text=sf_d.read(4000))
+                                    except Exception:
+                                        det_disk = "und"
+                                if det_disk != "und" and det_disk not in resume_req_langs:
+                                    continue
                             existing_on_disk.append(fp)
                     if existing_on_disk:
                         produced_srts.extend(existing_on_disk)
                         self.log(
                             f"⏭️ Хавтсанд бэлэн SRT аль хэдийн байна ({', '.join(os.path.basename(x) for x in existing_on_disk)}) — Whisper AI алгаслаа."
                         )
+
+                # Helper for translating a source SRT into target_lang ('es', 'en', etc.)
+                def _translate_srt_to_lang(src_srt_path: str, tgt_lang: str) -> Optional[str]:
+                    tgt_code = (tgt_lang or "es").lower()
+                    _lbls = {"es": "Испани", "en": "Англи", "mn": "Монгол", "ja": "Япон"}
+                    tgt_name = _lbls.get(tgt_code, tgt_code.upper())
+                    dst_tr = _alloc_srt_path(tgt_code, tgt_code, 1)
+                    self.set_state("translating")
+                    self.after(0, lambda n=tgt_name: self.metric_stage.configure(text=f"{batch_prefix}{n} орчуулга"))
+                    self.clear_srt_preview(f"─── {tgt_name} орчуулга ({tgt_code.upper()}): {os.path.basename(dst_tr)} ───")
+
+                    def on_tr_prog(d):
+                        elapsed = core.format_duration(time.time() - ep_started)
+                        done_n, tot_n = d.get("done", 0), d.get("total", 0)
+                        self.set_progress(
+                            d.get("percent", 0.0),
+                            f"{batch_prefix}{tgt_name} ({tgt_code.upper()}) руу орчуулж байна: {done_n} / {tot_n} мөр",
+                        )
+                        self.after(0, lambda p=f"{done_n} / {tot_n}", c=f"{done_n} мөр", e=elapsed: (
+                            self.metric_progress.configure(text=p),
+                            self.metric_size_cues.configure(text=c),
+                            self.metric_speed.configure(text=e),
+                        ))
+
+                    core.translate_srt_file(
+                        src_srt_path,
+                        dst_tr,
+                        target_lang=tgt_code,
+                        cancel_event=self.cancel_event,
+                        progress_cb=on_tr_prog,
+                        cue_cb=self.append_srt_cue,
+                        log_cb=self.log,
+                    )
+                    return dst_tr if os.path.exists(dst_tr) else None
+
+                # 2b-2b. If 'Хамгийн их → ES/EN' picked a richer subtitle in another language, translate it into target_lang!
+                if translate_to and produced_srts:
+                    src_best = produced_srts[0]
+                    src_lang_det = core.detect_subtitle_language(url=os.path.basename(src_best))
+                    if src_lang_det == "und" and os.path.exists(src_best):
+                        try:
+                            with open(src_best, "r", encoding="utf-8", errors="replace") as sf_b:
+                                src_lang_det = core.detect_subtitle_language(srt_text=sf_b.read(6000))
+                        except Exception:
+                            src_lang_det = "und"
+                    if src_lang_det != translate_to:
+                        self.log(
+                            f"🌍 Хамгийн их хадмалтай ({src_lang_det.upper()}) SRT-г {translate_to.upper()} хэл рүү орчуулж байна..."
+                        )
+                        tr_out = _translate_srt_to_lang(src_best, translate_to)
+                        if tr_out:
+                            try:
+                                if os.path.abspath(src_best) != os.path.abspath(tr_out):
+                                    os.remove(src_best)
+                            except Exception:
+                                pass
+                            produced_srts = [tr_out] + [p for p in produced_srts[1:] if p != src_best]
+
+                # 2b-3. Spanish-only smart fallback: if site has no native Spanish SRT, translate its native EN/JA SRT to Spanish (avoids slow Whisper!)
+                if not produced_srts and allowed_sub_langs == {"es"}:
+                    src_tmp_srt: Optional[str] = None
+                    try:
+                        if info and info.get("captured_subtitles"):
+                            fb_caps = core.filter_subtitles_by_lang(
+                                info["captured_subtitles"], {"en", "ja"}, keep_und_if_none=False
+                            )
+                            if fb_caps:
+                                cap0 = fb_caps[0]
+                                tmp_src = os.path.join(tempfile.gettempdir(), f"es_src_cap_{os.getpid()}_{int(time.time() * 1000)}.srt")
+                                if cap0.get("is_hls_vtt"):
+                                    src_tmp_srt = core.download_hls_subtitle_track(
+                                        cap0["url"], tmp_src, extra_headers=cap0.get("headers"), cancel_event=self.cancel_event, log_cb=self.log
+                                    )
+                                elif cap0.get("srt_text"):
+                                    with open(tmp_src, "w", encoding="utf-8") as sf:
+                                        sf.write(cap0["srt_text"])
+                                    src_tmp_srt = tmp_src
+                        if not src_tmp_srt and info and info.get("hls_subtitle_tracks"):
+                            fb_hls = core.filter_subtitles_by_lang(
+                                info["hls_subtitle_tracks"], {"en", "ja"}, keep_und_if_none=False
+                            )
+                            if fb_hls:
+                                tmp_src = os.path.join(tempfile.gettempdir(), f"es_src_hls_{os.getpid()}_{int(time.time() * 1000)}.srt")
+                                src_tmp_srt = core.download_hls_subtitle_track(
+                                    fb_hls[0]["url"],
+                                    tmp_src,
+                                    extra_headers=(info.get("extra_headers") or extra_headers),
+                                    cancel_event=self.cancel_event,
+                                    log_cb=self.log,
+                                )
+                        if not src_tmp_srt and video_path:
+                            fb_emb = core.extract_embedded_subtitles_filtered(
+                                video_path,
+                                tempfile.gettempdir(),
+                                f"es_src_emb_{os.getpid()}_{int(time.time() * 1000)}",
+                                allowed_langs={"en", "ja"},
+                                log_cb=self.log,
+                            )
+                            if fb_emb:
+                                src_tmp_srt = fb_emb[0]
+                        if src_tmp_srt and os.path.exists(src_tmp_srt):
+                            self.log("🌍 Сайтад бэлэн Испани хадмал байхгүй тул бэлэн EN/JA хадмалыг Испани (ES) руу орчуулж байна...")
+                            es_out = _translate_srt_to_lang(src_tmp_srt, "es")
+                            if es_out:
+                                produced_srts.append(es_out)
+                                self.log(f"✅ Испани SRT хадгалагдлаа: {os.path.basename(es_out)}")
+                    finally:
+                        if src_tmp_srt and os.path.exists(src_tmp_srt):
+                            try:
+                                os.remove(src_tmp_srt)
+                            except Exception:
+                                pass
 
                 # Show preview for ready-made / extracted SRTs
                 if produced_srts and os.path.exists(produced_srts[0]):
@@ -3442,7 +3683,14 @@ class VideoDownloaderGUI(ctk.CTk):
                         self.set_state("srt")
                         self.after(0, lambda: self.metric_stage.configure(text=f"{batch_prefix}Whisper AI"))
                         lang, w_task = WHISPER_MODES.get(whisper_mode, ("ja", "translate"))
-                        suffix = ".whisper.srt" if multi else (".ja.srt" if (lang == "ja" and w_task == "transcribe") else ".en.srt")
+                        if multi:
+                            suffix = ".whisper.srt"
+                        elif lang == "ja" and w_task == "transcribe":
+                            suffix = ".ja.srt"
+                        elif lang == "es" and w_task == "transcribe":
+                            suffix = ".es.srt"
+                        else:
+                            suffix = ".en.srt"
                         out_srt = os.path.join(out_dir, f"{stem}{suffix}")
                         self.clear_srt_preview(f"─── Whisper AI ({whisper_model}): {os.path.basename(out_srt)} ───")
 
@@ -3503,7 +3751,21 @@ class VideoDownloaderGUI(ctk.CTk):
                         )
                         produced_srts.append(out_ocr)
 
-                # No automatic Mongolian translation — keep original English/Japanese SRT directly!
+                    # If user picked a specific target translation language (e.g. 'Зөвхөн Испани (ES)' or 'Хамгийн их → ES/EN') and Whisper/OCR produced another language, translate it
+                    post_ai_tgt = translate_to or ("es" if allowed_sub_langs == {"es"} else None)
+                    if post_ai_tgt and produced_srts:
+                        first_ai = produced_srts[0]
+                        if not first_ai.lower().endswith(f".{post_ai_tgt}.srt"):
+                            self.log(f"🌍 Үүсгэсэн хадмалыг {post_ai_tgt.upper()} хэл рүү орчуулж байна...")
+                            tr_ai_out = _translate_srt_to_lang(first_ai, post_ai_tgt)
+                            if tr_ai_out:
+                                try:
+                                    os.remove(first_ai)
+                                except Exception:
+                                    pass
+                                produced_srts = [tr_ai_out] + [p for p in produced_srts[1:] if p != first_ai]
+
+                # No automatic Mongolian translation — keep selected language SRT directly!
 
             if produced_srts:
                 self.last_srt_path = produced_srts[-1]

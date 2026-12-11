@@ -546,8 +546,10 @@ def parse_srt_text(raw: str) -> list[SrtCue]:
     if not text:
         return cues
 
-    # Remove WebVTT header and NOTE/STYLE/REGION blocks cleanly
-    text = re.sub(r"^WEBVTT[^\n]*\n?", "", text, flags=re.I)
+    # Remove all WebVTT segment headers / metadata lines (including repeated headers in joined HLS VTT segments)
+    text = re.sub(r"(?im)^WEBVTT[^\n]*\n?", "", text)
+    text = re.sub(r"(?im)^X-TIMESTAMP-MAP=[^\n]*\n?", "", text)
+    text = re.sub(r"(?im)^(?:KIND|LANGUAGE):[^\n]*\n?", "", text)
 
     blocks = re.split(r"\n{2,}", text)
     idx_counter = 1
@@ -559,7 +561,7 @@ def parse_srt_text(raw: str) -> list[SrtCue]:
         if first_up.startswith(("NOTE", "STYLE", "REGION", "KIND:", "LANGUAGE:")):
             continue
         ts_line_idx = -1
-        for i, ln in enumerate(lines[:2]):
+        for i, ln in enumerate(lines):
             if "-->" in ln:
                 ts_line_idx = i
                 break
@@ -575,8 +577,13 @@ def parse_srt_text(raw: str) -> list[SrtCue]:
         start = parse_srt_timestamp(start_tok)
         end = parse_srt_timestamp(end_tok)
         body_raw = "\n".join(lines[ts_line_idx + 1 :]).strip()
-        # Strip WebVTT / HTML inline tags like <c.color>, <i>, <v Speaker>, timestamps <00:01.000>
-        body = re.sub(r"<[^>]+>", "", body_raw)
+        # Strip WebVTT / HTML inline formatting tags (<i>, <c.color>, <v Speaker>, <00:01.000>) without erasing plain words
+        body = re.sub(
+            r"</?(?:c|v|lang|i|b|u|s|em|strong|ruby|rt|rp|font|span|br|div|p|small|sub|sup|a)(?:[\s.][^>]*)?\s*/?>|<\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*>",
+            "",
+            body_raw,
+            flags=re.I,
+        )
         # Decode basic HTML entities
         body = (
             body.replace("&amp;", "&")
@@ -668,6 +675,88 @@ def parse_any_subtitle_text(raw: str) -> tuple[list[SrtCue], str]:
         if cues:
             return cues, "srt"
     return [], ""
+
+
+def score_subtitle_cues(cues: list[SrtCue]) -> dict:
+    """Measure subtitle completeness: meaningful cues, total cues, language-normalized char count, and end time."""
+    if not cues:
+        return {"meaningful_cues": 0, "cues_count": 0, "norm_chars": 0, "last_end": 0.0}
+    meaningful = 0
+    norm_chars = 0.0
+    last_end = 0.0
+    for c in cues:
+        txt = (c.text or "").strip()
+        if c.end > last_end:
+            last_end = float(c.end)
+        # Count Unicode word characters (letters/digits across all scripts)
+        word_chars = re.findall(r"[^\W_]", txt)
+        if word_chars:
+            meaningful += 1
+            cjk_count = len(re.findall(r"[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]", txt))
+            thai_count = len(re.findall(r"[\u0E00-\u0EFF]", txt))
+            other_count = max(0, len(word_chars) - cjk_count - thai_count)
+            norm_chars += cjk_count * 2.5 + thai_count * 1.8 + other_count
+    return {
+        "meaningful_cues": meaningful,
+        "cues_count": len(cues),
+        "norm_chars": int(round(norm_chars)),
+        "last_end": last_end,
+    }
+
+
+def score_subtitle_text(raw: str) -> dict:
+    """Parse any SRT/VTT/ASS text and return its richness metrics."""
+    cues, _fmt = parse_any_subtitle_text(raw)
+    return score_subtitle_cues(cues)
+
+
+def subtitle_richness_rank(
+    score: dict,
+    lang: str = "und",
+    preferred_lang: Optional[str] = None,
+) -> tuple[int, int, int, float, int]:
+    """Sorting key (higher is better) to choose the fullest/richest subtitle track."""
+    pref_bonus = 2 if (preferred_lang and lang == preferred_lang) else (1 if lang in ("en", "es", "ja") else 0)
+    return (
+        int(score.get("meaningful_cues", 0)),
+        int(score.get("cues_count", 0)),
+        int(score.get("norm_chars", 0)),
+        round(float(score.get("last_end", 0.0)), 1),
+        pref_bonus,
+    )
+
+
+def pick_best_scored_subtitle(
+    entries: list[dict],
+    preferred_lang: Optional[str] = None,
+) -> tuple[Optional[dict], list[dict]]:
+    """
+    Given entries each having {'score': dict, '_lang': str, ...}, rank them by richness.
+    If preferred_lang is already as complete as the #1 winner (>=98% cues and >=92% text richness),
+    prefer it directly to avoid needless translation.
+    """
+    valid = [e for e in (entries or []) if int((e.get("score") or {}).get("cues_count", 0)) > 0]
+    if not valid:
+        return None, []
+    ranked = sorted(
+        valid,
+        key=lambda e: subtitle_richness_rank(e["score"], e.get("_lang") or "und", preferred_lang),
+        reverse=True,
+    )
+    winner = ranked[0]
+    if preferred_lang and (winner.get("_lang") or "und") != preferred_lang:
+        top_sc = winner["score"]
+        top_m = max(1, int(top_sc.get("meaningful_cues", 0) or top_sc.get("cues_count", 1)))
+        top_nc = max(1, int(top_sc.get("norm_chars", 0)))
+        for cand in ranked[1:]:
+            if (cand.get("_lang") or "und") == preferred_lang:
+                c_sc = cand["score"]
+                c_m = int(c_sc.get("meaningful_cues", 0) or c_sc.get("cues_count", 0))
+                c_nc = int(c_sc.get("norm_chars", 0))
+                if c_m >= top_m * 0.98 and c_nc >= top_nc * 0.80:
+                    winner = cand
+                break
+    return winner, ranked
 
 
 def convert_subtitle_file_to_srt(input_path: str, output_srt: str) -> str:
@@ -2182,9 +2271,11 @@ def download_hls_subtitle_track(
     sub_url: str,
     output_srt: str,
     extra_headers: Optional[dict] = None,
+    cancel_event: Optional[threading.Event] = None,
+    quiet: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
-    """Download an HLS WebVTT subtitle playlist or direct VTT/SRT/ASS file and convert to SRT (with header fallback & parallel segments)."""
+    """Download an HLS WebVTT subtitle playlist or direct VTT/SRT/ASS file and convert to SRT (keep-alive pool + retry recovery)."""
     log = log_cb or (lambda _m: None)
     base_headers = _build_request_headers(sub_url, extra_headers=extra_headers)
     variants = _build_segment_header_variants(sub_url, sub_url, base_headers)
@@ -2198,6 +2289,7 @@ def download_hls_subtitle_track(
         last_exc: Optional[Exception] = None
         for _vname, hdrs in cand_list:
             for attempt in range(2):
+                check_cancel(cancel_event)
                 try:
                     with httpx.Client(headers=hdrs, timeout=timeout_cfg, follow_redirects=True) as cli:
                         r = cli.get(target_url)
@@ -2206,13 +2298,16 @@ def download_hls_subtitle_track(
                     last_exc = RuntimeError(f"HTTP {r.status_code}")
                     if r.status_code in (401, 403):
                         break  # try next header variant immediately
+                except TaskCancelled:
+                    raise
                 except Exception as exc:
                     last_exc = exc
                 if attempt == 0:
-                    time.sleep(0.4)
+                    time.sleep(0.35)
         raise last_exc or RuntimeError("Хадмал татаж чадсангүй")
 
     try:
+        check_cancel(cancel_event)
         txt, final_url, good_hdrs = _fetch_text_with_fallback(sub_url)
         chunks: list[str] = []
         if "#EXTM3U" in txt:
@@ -2222,35 +2317,66 @@ def download_hls_subtitle_track(
                 if ln.strip() and not ln.strip().startswith("#")
             ]
             if seg_urls:
-                def _dl_sub_seg(su: str) -> str:
-                    for attempt in range(3):
-                        try:
-                            with httpx.Client(headers=good_hdrs, timeout=timeout_cfg, follow_redirects=True) as cli:
-                                rs = cli.get(su)
-                            if rs.status_code == 200:
-                                return rs.text
-                            if rs.status_code in (401, 403):
-                                # Try minimal headers fallback
-                                with httpx.Client(headers={"User-Agent": USER_AGENT, "Accept": "*/*"}, timeout=timeout_cfg, follow_redirects=True) as cli2:
-                                    rs2 = cli2.get(su)
-                                if rs2.status_code == 200:
-                                    return rs2.text
-                        except Exception:
-                            pass
-                        time.sleep(0.3 * (attempt + 1))
-                    return ""
+                limits = httpx.Limits(max_connections=8, max_keepalive_connections=6)
+                with httpx.Client(headers=good_hdrs, timeout=timeout_cfg, follow_redirects=True, limits=limits) as shared_cli:
+                    def _dl_sub_seg(idx_url: tuple[int, str]) -> tuple[int, str]:
+                        idx_s, su = idx_url
+                        for attempt in range(3):
+                            if cancel_event is not None and cancel_event.is_set():
+                                return idx_s, ""
+                            try:
+                                rs = shared_cli.get(su)
+                                if rs.status_code == 200 and rs.text:
+                                    return idx_s, rs.text
+                                if rs.status_code in (401, 403):
+                                    with httpx.Client(headers={"User-Agent": USER_AGENT, "Accept": "*/*"}, timeout=timeout_cfg, follow_redirects=True) as cli2:
+                                        rs2 = cli2.get(su)
+                                    if rs2.status_code == 200 and rs2.text:
+                                        return idx_s, rs2.text
+                            except Exception:
+                                pass
+                            time.sleep(0.25 * (attempt + 1))
+                        return idx_s, ""
 
-                workers = max(1, min(12, len(seg_urls)))
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    chunks = [t for t in pool.map(_dl_sub_seg, seg_urls) if t]
+                    workers = max(1, min(6, len(seg_urls)))
+                    results_map: dict[int, str] = {}
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for idx_s, body in pool.map(_dl_sub_seg, list(enumerate(seg_urls))):
+                            results_map[idx_s] = body
+
+                check_cancel(cancel_event)
+                # Sequential recovery pass for any segment that failed under concurrency / rate-limiting
+                failed_indices = [i for i in range(len(seg_urls)) if not results_map.get(i)]
+                if failed_indices:
+                    still_failed = 0
+                    for fi in failed_indices:
+                        check_cancel(cancel_event)
+                        recovered = ""
+                        for attempt in range(3):
+                            try:
+                                rec_txt, _u, _h = _fetch_text_with_fallback(seg_urls[fi], preferred_hdrs=good_hdrs)
+                                if rec_txt:
+                                    recovered = rec_txt
+                                    break
+                            except TaskCancelled:
+                                raise
+                            except Exception:
+                                time.sleep(0.4 * (attempt + 1))
+                        if recovered:
+                            results_map[fi] = recovered
+                        else:
+                            still_failed += 1
+                    if still_failed and not quiet:
+                        log(f"⚠️ Хадмалын {still_failed}/{len(seg_urls)} сегмент татагдсангүй.")
+
+                chunks = [results_map[i] for i in range(len(seg_urls)) if results_map.get(i)]
         else:
             chunks.append(txt)
 
         combined = "\n\n".join(chunks)
         cues, _fmt = parse_any_subtitle_text(combined)
         if not cues:
-            # Retry after stripping WEBVTT header / tags explicitly
-            cleaned = re.sub(r"^WEBVTT[^\n]*\n", "", combined, flags=re.I | re.M)
+            cleaned = re.sub(r"(?im)^WEBVTT[^\n]*\n?", "", combined)
             cleaned = re.sub(r"<[^>]+>", "", cleaned)
             cues = parse_srt_text(cleaned)
         if not cues:
@@ -2262,11 +2388,137 @@ def download_hls_subtitle_track(
                 continue
             deduped.append(SrtCue(index=len(deduped) + 1, start=c.start, end=c.end, text=c.text))
         write_srt_file(deduped, output_srt)
-        log(f"✅ HLS дотроос soft subtitle татлаа: {os.path.basename(output_srt)} ({len(deduped)} мөр)")
+        if not quiet:
+            log(f"✅ HLS дотроос soft subtitle татлаа: {os.path.basename(output_srt)} ({len(deduped)} мөр)")
         return output_srt
+    except TaskCancelled:
+        raise
     except Exception as e:
-        log(f"⚠️ HLS soft subtitle татахад алдаа ({e}), AI/OCR руу шилжинэ.")
+        if not quiet:
+            log(f"⚠️ HLS soft subtitle татахад алдаа ({e}), AI/OCR руу шилжинэ.")
         return None
+
+
+def select_richest_subtitle_candidate(
+    captured_subtitles: Optional[list[dict]] = None,
+    hls_subtitle_tracks: Optional[list[dict]] = None,
+    extra_headers: Optional[dict] = None,
+    preferred_lang: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[Optional[dict], list[dict]]:
+    """
+    Compare ALL available subtitle tracks across captured_subtitles and hls_subtitle_tracks,
+    fetching unfetched HLS/VTT playlists in parallel, and return the single track with the
+    most complete subtitle content (meaningful cue count + text richness).
+    """
+    log = log_cb or (lambda _m: None)
+    check_cancel(cancel_event)
+
+    merged_by_url: dict[str, dict] = {}
+    ordered_keys: list[str] = []
+
+    def _add_candidate(item: dict, is_hls_track: bool = False):
+        u = (item.get("url") or "").strip()
+        key = u or f"inline_{len(ordered_keys)}"
+        cand = dict(item)
+        if is_hls_track and not cand.get("srt_text"):
+            cand["is_hls_vtt"] = True
+            cand.setdefault("label", cand.get("name") or cand.get("lang") or "Subtitle")
+        if key in merged_by_url:
+            # Prefer entry that already has srt_text cached
+            if cand.get("srt_text") and not merged_by_url[key].get("srt_text"):
+                merged_by_url[key] = cand
+        else:
+            merged_by_url[key] = cand
+            ordered_keys.append(key)
+
+    for cap in (captured_subtitles or []):
+        _add_candidate(cap, is_hls_track=False)
+    for hsub in (hls_subtitle_tracks or []):
+        _add_candidate(hsub, is_hls_track=True)
+
+    candidates = [merged_by_url[k] for k in ordered_keys]
+    if not candidates:
+        return None, []
+
+    need_fetch = [c for c in candidates if not c.get("srt_text") and (c.get("url") or "").startswith("http")]
+    if need_fetch:
+        log(f"🔎 Хамгийн их хадмалтай хэлийг олохын тулд нийт {len(candidates)} хадмалыг харьцуулж шалгаж байна...")
+
+        def _fetch_one(idx_cand: tuple[int, dict]) -> tuple[int, str]:
+            idx_c, c = idx_cand
+            if cancel_event is not None and cancel_event.is_set():
+                return idx_c, ""
+            tmp_p = os.path.join(
+                tempfile.gettempdir(),
+                f"probe_sub_{os.getpid()}_{idx_c}_{int(time.time() * 1000)}.srt",
+            )
+            try:
+                hdrs = c.get("headers") or extra_headers
+                got = download_hls_subtitle_track(
+                    c["url"],
+                    tmp_p,
+                    extra_headers=hdrs,
+                    cancel_event=cancel_event,
+                    quiet=True,
+                )
+                if got and os.path.exists(got):
+                    with open(got, "r", encoding="utf-8", errors="replace") as sf:
+                        return idx_c, sf.read()
+            except TaskCancelled:
+                raise
+            except Exception:
+                pass
+            finally:
+                if os.path.exists(tmp_p):
+                    try:
+                        os.remove(tmp_p)
+                    except Exception:
+                        pass
+            return idx_c, ""
+
+        workers = max(1, min(6, len(need_fetch)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for idx_c, fetched_srt in pool.map(_fetch_one, list(enumerate(need_fetch))):
+                if fetched_srt:
+                    need_fetch[idx_c]["srt_text"] = fetched_srt
+
+    check_cancel(cancel_event)
+    scored: list[dict] = []
+    for c in candidates:
+        raw_txt = c.get("srt_text") or ""
+        if not raw_txt.strip():
+            continue
+        sc = score_subtitle_text(raw_txt)
+        if sc["cues_count"] <= 0:
+            continue
+        lang = detect_subtitle_language(
+            label=c.get("label") or c.get("name") or "",
+            url=c.get("url") or "",
+            srt_text=raw_txt[:6000],
+            lang_code=c.get("lang") or c.get("srclang") or "",
+        )
+        entry = dict(c)
+        entry["_lang"] = lang
+        entry["score"] = sc
+        entry["cues_count"] = sc["cues_count"]
+        scored.append(entry)
+
+    winner, ranked = pick_best_scored_subtitle(scored, preferred_lang=preferred_lang)
+    if winner:
+        top_parts = []
+        for r in ranked[:5]:
+            r_lang = (r.get("_lang") or "und").upper()
+            r_cnt = int(r["score"]["cues_count"])
+            top_parts.append(f"{r_lang} ({r_cnt})")
+        w_lang = (winner.get("_lang") or "und").upper()
+        w_cnt = int(winner["score"]["cues_count"])
+        log(
+            f"🏆 Хамгийн их хадмалтайг сонголоо: {w_lang} ({w_cnt} мөр) | "
+            f"{len(ranked)} хэл шалгалаа — Топ {len(top_parts)}: {', '.join(top_parts)}"
+        )
+    return winner, ranked
 
 
 def extract_direct_subtitle_info(
@@ -2343,7 +2595,9 @@ _LANG_CODE_MAP = {
     "en": "en", "eng": "en", "english": "en",
     "ja": "ja", "jp": "ja", "jpn": "ja", "japanese": "ja", "日本語": "ja",
     "mn": "mn", "mon": "mn", "mongolian": "mn", "монгол": "mn",
-    "es": "es", "spa": "es", "spanish": "es", "español": "es", "espanol": "es", "castellano": "es",
+    "es": "es", "spa": "es", "esp": "es", "spanish": "es", "español": "es", "espanol": "es",
+    "castellano": "es", "castilian": "es", "latino": "es", "latinoamerica": "es", "latinoamérica": "es",
+    "es-419": "es", "es-la": "es", "es-mx": "es", "es-es": "es", "es_419": "es", "es_la": "es", "es_mx": "es", "es_es": "es",
     "fr": "fr", "fre": "fr", "fra": "fr", "french": "fr", "français": "fr", "francais": "fr",
     "de": "de", "ger": "de", "deu": "de", "german": "de", "deutsch": "de",
     "ru": "ru", "rus": "ru", "russian": "ru", "русский": "ru",
@@ -2435,7 +2689,8 @@ _LANG_DISPLAY_NAMES = {
 
 _URL_LONG_LANG_WORDS = (
     ("english", "en"), ("japanese", "ja"), ("mongolian", "mn"), ("spanish", "es"),
-    ("espanol", "es"), ("french", "fr"), ("francais", "fr"), ("german", "de"),
+    ("espanol", "es"), ("español", "es"), ("castellano", "es"), ("latino", "es"),
+    ("french", "fr"), ("francais", "fr"), ("german", "de"),
     ("deutsch", "de"), ("russian", "ru"), ("portuguese", "pt"), ("portugues", "pt"),
     ("italian", "it"), ("italiano", "it"), ("korean", "ko"), ("chinese", "zh"),
     ("arabic", "ar"), ("vietnamese", "vi"), ("indonesian", "id"), ("turkish", "tr"),
@@ -2450,7 +2705,7 @@ _URL_LONG_LANG_WORDS = (
 )
 
 _URL_SHORT_LANG_CODES = (
-    "eng", "en", "jpn", "ja", "jp", "mon", "mn", "spa", "es", "fre", "fra", "fr",
+    "eng", "en", "jpn", "ja", "jp", "mon", "mn", "spa", "esp", "es", "fre", "fra", "fr",
     "ger", "deu", "de", "rus", "ru", "por", "pt", "ita", "it", "kor", "ko",
     "chi", "zho", "zh", "ara", "ar", "vie", "vi", "tha", "th", "tur", "tr",
     "pol", "pl", "ind", "nl", "nld", "dut", "ukr", "uk", "hin", "hi", "ron", "ro",
@@ -2680,8 +2935,11 @@ def filter_subtitles_by_lang(
     if not matched and keep_und_if_none:
         matched = [d for d in annotated if d["_lang"] == "und"]
 
-    # Prefer English first, then Japanese, then larger cue count
-    order = {"en": 0, "ja": 1}
+    # Prefer requested primary language first, then larger cue count
+    if allowed_langs and "es" in allowed_langs and "en" not in allowed_langs:
+        order = {"es": 0, "en": 1, "ja": 2}
+    else:
+        order = {"en": 0, "ja": 1, "es": 2}
     matched.sort(key=lambda d: (order.get(d["_lang"], 9), -(d.get("cues_count") or 0)))
     return matched
 
@@ -3617,97 +3875,141 @@ class _BrowserMediaCollector:
                         if tracks and fr.url:
                             with self.lock:
                                 self.sub_frame_urls.add(fr.url)
+                        # If user wants Spanish-only ('es') but frame has no explicit Spanish track, keep 'en' as fallback source
+                        es_only_fallback_en = False
+                        if tracks and self.allowed_sub_langs == {"es"}:
+                            has_es_track = any(
+                                detect_subtitle_language(
+                                    label=t.get("label") or "",
+                                    url=urljoin(fr.url or self.last_page_url, (t.get("src") or "").strip()),
+                                    lang_code=t.get("lang") or "",
+                                ) == "es"
+                                for t in tracks
+                            )
+                            es_only_fallback_en = not has_es_track
+                        pending_tracks: list[tuple[str, str, str, dict[str, str]]] = []
+                        fr_ref_url = fr.url or self.last_page_url
                         for tr in (tracks or []):
                             check_cancel(cancel_event)
-                            if deadline is not None and time.monotonic() > deadline:
-                                break
-                            tu = urljoin(fr.url or self.last_page_url, (tr.get("src") or "").strip())
+                            tu = urljoin(fr_ref_url, (tr.get("src") or "").strip())
                             if not tu or tu in self.seen_sub_urls or not tu.startswith("http"):
                                 continue
                             tr_label = tr.get("label") or ""
                             tr_lang = tr.get("lang") or ""
                             # Skip explicitly unwanted subtitle languages BEFORE fetching over HTTP!
-                            if not self._is_sub_allowed(label=tr_label, url=tu, lang_code=tr_lang, allow_und=True):
+                            det_pre = detect_subtitle_language(label=tr_label, url=tu, lang_code=tr_lang)
+                            allowed_pre = self._is_sub_allowed(label=tr_label, url=tu, lang_code=tr_lang, allow_und=True)
+                            if not allowed_pre and not (es_only_fallback_en and det_pre == "en"):
                                 with self.lock:
                                     self.seen_sub_urls.add(tu)
                                     self.skipped_sub_count += 1
                                 skipped_now += 1
                                 continue
-                            try:
-                                req_h = _build_request_headers(
-                                    tu, referer=fr.url or self.last_page_url, profile_dir=self.profile_dir
-                                )
-                                sub_body = ""
-                                for _vn, vh in _build_segment_header_variants(tu, fr.url or self.last_page_url, req_h)[:3]:
+                            req_h = _build_request_headers(tu, referer=fr_ref_url, profile_dir=self.profile_dir)
+                            pending_tracks.append((tu, tr_label, tr_lang, req_h))
+
+                        if pending_tracks:
+                            # Fetch DOM <track> URLs over HTTP in parallel (fast even for 26+ language tracks!)
+                            def _fetch_dom_track_http(item_t: tuple[str, str, str, dict[str, str]]) -> tuple[str, str, str, dict[str, str], str]:
+                                tu_i, lbl_i, lng_i, rh_i = item_t
+                                if cancel_event is not None and cancel_event.is_set():
+                                    return tu_i, lbl_i, lng_i, rh_i, ""
+                                body_i = ""
+                                used_h = rh_i
+                                for _vn, vh in _build_segment_header_variants(tu_i, fr_ref_url, rh_i)[:3]:
                                     try:
                                         r_sub = httpx.get(
-                                            tu, headers=vh, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True
+                                            tu_i, headers=vh, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True
                                         )
                                         if r_sub.status_code == 200 and r_sub.text.strip():
-                                            sub_body = r_sub.text
-                                            req_h = vh
+                                            body_i = r_sub.text
+                                            used_h = vh
                                             break
                                         if r_sub.status_code not in (401, 403):
                                             break
                                     except Exception:
                                         continue
-                                # Fallback: fetch via Chrome's own session inside the player frame (Cloudflare/cookie-gated subs)
-                                if not sub_body and not _is_skippable_frame(fr):
-                                    try:
-                                        sub_body = fr.evaluate(
-                                            """async (u) => {
-                                                const ctrl = new AbortController();
-                                                const t = setTimeout(() => ctrl.abort(), 3800);
-                                                try {
-                                                    const work = (async () => {
+                                return tu_i, lbl_i, lng_i, used_h, body_i
+
+                            t_workers = max(1, min(8, len(pending_tracks)))
+                            fetched_results: list[tuple[str, str, str, dict[str, str], str]] = []
+                            with ThreadPoolExecutor(max_workers=t_workers) as tpool:
+                                fetched_results = list(tpool.map(_fetch_dom_track_http, pending_tracks))
+
+                            # Batched browser-context fallback for cookie/Cloudflare-gated tracks (single Promise.all!)
+                            need_browser_idx = [i for i, r in enumerate(fetched_results) if not r[4]]
+                            if need_browser_idx and not _is_skippable_frame(fr):
+                                check_cancel(cancel_event)
+                                try:
+                                    b_urls = [fetched_results[i][0] for i in need_browser_idx]
+                                    b_bodies = fr.evaluate(
+                                        """async (urls) => {
+                                            const ctrl = new AbortController();
+                                            const timer = setTimeout(() => ctrl.abort(), 4500);
+                                            try {
+                                                const jobs = urls.map(async (u) => {
+                                                    try {
                                                         const r = await fetch(u, {credentials: 'include', signal: ctrl.signal});
                                                         if (!r.ok) return '';
                                                         return (await r.text()).slice(0, 1500000);
-                                                    })();
-                                                    const guard = new Promise(res => setTimeout(() => res(''), 4200));
-                                                    return await Promise.race([work, guard]);
-                                                } catch (e) { return ''; } finally { clearTimeout(t); }
-                                            }""",
-                                            tu,
-                                        ) or ""
-                                    except Exception:
-                                        sub_body = ""
-                                if sub_body:
-                                    if "#xywh=" in sub_body[:2000] or ".jpg" in sub_body[:1200] or ".webp" in sub_body[:1200]:
+                                                    } catch (e) { return ''; }
+                                                });
+                                                const guard = new Promise(res => setTimeout(() => res(urls.map(() => '')), 5000));
+                                                return await Promise.race([Promise.all(jobs), guard]);
+                                            } catch (e) { return urls.map(() => ''); } finally { clearTimeout(timer); }
+                                        }""",
+                                        b_urls,
+                                    ) or []
+                                    if isinstance(b_bodies, list):
+                                        for idx_pos, b_txt in zip(need_browser_idx, b_bodies):
+                                            if b_txt:
+                                                tu_i, lbl_i, lng_i, rh_i, _ = fetched_results[idx_pos]
+                                                fetched_results[idx_pos] = (tu_i, lbl_i, lng_i, rh_i, b_txt)
+                                except Exception:
+                                    pass
+
+                            for tu, tr_label, tr_lang, req_h, sub_body in fetched_results:
+                                check_cancel(cancel_event)
+                                if not sub_body:
+                                    continue
+                                if "#xywh=" in sub_body[:2000] or ".jpg" in sub_body[:1200] or ".webp" in sub_body[:1200]:
+                                    with self.lock:
+                                        self.seen_sub_urls.add(tu)
+                                    continue
+                                cues, fmt = parse_any_subtitle_text(sub_body)
+                                if len(cues) >= 1:
+                                    srt_text = format_cues_to_srt(cues)
+                                    det_post = detect_subtitle_language(
+                                        label=tr_label, url=tu, srt_text=srt_text, lang_code=tr_lang
+                                    )
+                                    allowed_post = self._is_sub_allowed(
+                                        label=tr_label, url=tu, srt_text=srt_text, lang_code=tr_lang, allow_und=True
+                                    )
+                                    if not allowed_post and not (es_only_fallback_en and det_post == "en"):
                                         with self.lock:
                                             self.seen_sub_urls.add(tu)
+                                            self.skipped_sub_count += 1
+                                        skipped_now += 1
                                         continue
-                                    cues, fmt = parse_any_subtitle_text(sub_body)
-                                    if len(cues) >= 1:
-                                        srt_text = format_cues_to_srt(cues)
-                                        if not self._is_sub_allowed(
-                                            label=tr_label, url=tu, srt_text=srt_text, lang_code=tr_lang, allow_und=True
-                                        ):
-                                            with self.lock:
-                                                self.seen_sub_urls.add(tu)
-                                                self.skipped_sub_count += 1
-                                            skipped_now += 1
-                                            continue
-                                        h_val = hash(srt_text[:2000])
-                                        with self.lock:
-                                            if h_val not in self.seen_sub_hashes:
-                                                self.seen_sub_urls.add(tu)
-                                                self.seen_sub_hashes.add(h_val)
-                                                self.captured_subs.append({
-                                                    "url": tu,
-                                                    "label": tr_label or _guess_sub_label(tu),
-                                                    "lang": tr_lang,
-                                                    "format": fmt,
-                                                    "cues_count": len(cues),
-                                                    "srt_text": srt_text,
-                                                    "is_hls_vtt": False,
-                                                    "headers": req_h,
-                                                })
+                                    h_val = hash(srt_text[:2000])
+                                    with self.lock:
+                                        if h_val not in self.seen_sub_hashes:
+                                            self.seen_sub_urls.add(tu)
+                                            self.seen_sub_hashes.add(h_val)
+                                            self.captured_subs.append({
+                                                "url": tu,
+                                                "label": tr_label or _guess_sub_label(tu),
+                                                "lang": tr_lang,
+                                                "format": fmt,
+                                                "cues_count": len(cues),
+                                                "srt_text": srt_text,
+                                                "is_hls_vtt": False,
+                                                "headers": req_h,
+                                            })
+                                            if len(pending_tracks) <= 6:
                                                 self.log(f"✅ DOM <track> хадмал олдлоо: {tr_label or _guess_sub_label(tu)} ({len(cues)} мөр)")
-                            except TaskCancelled:
-                                raise
-                            except Exception:
-                                pass
+                            if len(pending_tracks) > 6 and self.captured_subs:
+                                self.log(f"✅ DOM <track>-аас нийт {len(self.captured_subs)} хэлний хадмал барилаа.")
                     except TaskCancelled:
                         raise
                     except Exception:
@@ -3832,13 +4134,15 @@ class _BrowserMediaCollector:
                 "дахин 'Шалгах' дарна уу!"
             )
 
-        self.captured_subs.sort(
-            key=lambda s: (
-                0 if detect_subtitle_language(s.get("label", ""), s.get("url", ""), s.get("srt_text", ""), s.get("lang", "")) == "en"
-                else (1 if detect_subtitle_language(s.get("label", ""), s.get("url", ""), s.get("srt_text", ""), s.get("lang", "")) == "ja" else 2),
-                -s["cues_count"],
-            )
-        )
+        def _cap_sort_rank(s: dict) -> tuple[int, int]:
+            lc = detect_subtitle_language(s.get("label", ""), s.get("url", ""), s.get("srt_text", ""), s.get("lang", ""))
+            if self.allowed_sub_langs and "es" in self.allowed_sub_langs and "en" not in self.allowed_sub_langs:
+                r = 0 if lc == "es" else (1 if lc == "en" else 2)
+            else:
+                r = 0 if lc == "en" else (1 if lc == "ja" else (2 if lc == "es" else 3))
+            return (r, -(s.get("cues_count") or 0))
+
+        self.captured_subs.sort(key=_cap_sort_rank)
         if duration <= 0 and expected_dur > 0:
             duration = expected_dur
 
@@ -6126,6 +6430,8 @@ def download_ytdlp_video(
     download_subs: bool = True,
     sub_langs: str = "en,en-.*,en_.*,eng,ja,ja-.*,ja_.*,jpn",
     allowed_sub_langs: Optional[set[str]] = None,
+    pick_most: bool = False,
+    preferred_sub_lang: Optional[str] = None,
     referer: Optional[str] = None,
     extra_headers: Optional[dict] = None,
     profile_dir: Optional[str] = None,
@@ -6176,10 +6482,13 @@ def download_ytdlp_video(
             if k.lower() not in ("referer",):
                 cmd.extend(["--add-header", f"{k}:{v}"])
     if download_subs:
+        eff_sub_langs = sub_langs or "en,en-.*,en_.*,eng,ja,ja-.*,ja_.*,jpn"
+        cmd.append("--write-subs")
+        # Avoid combining --write-auto-subs with --sub-langs all (prevents YouTube 429 on 150+ auto-translated tracks)
+        if eff_sub_langs.strip().lower() != "all":
+            cmd.append("--write-auto-subs")
         cmd.extend([
-            "--write-subs",
-            "--write-auto-subs",
-            "--sub-langs", sub_langs or "en,en-.*,en_.*,eng,ja,ja-.*,ja_.*,jpn",
+            "--sub-langs", eff_sub_langs,
             "--convert-subs", "srt",
         ])
     cmd.append(url)
@@ -6252,7 +6561,39 @@ def download_ytdlp_video(
             pass
     srt_files = sorted(set(srt_files))
 
-    if allowed_sub_langs and srt_files:
+    if pick_most and len(srt_files) > 1:
+        scored_files: list[dict] = []
+        for sp in srt_files:
+            rel = os.path.basename(sp)
+            stem_no_ext = os.path.splitext(rel)[0]
+            tail_code = stem_no_ext[len(safe_base):].lstrip("._-") if stem_no_ext.startswith(safe_base) else ""
+            raw_txt = ""
+            try:
+                with open(sp, "r", encoding="utf-8", errors="replace") as sf:
+                    raw_txt = sf.read()
+            except Exception:
+                continue
+            sc = score_subtitle_text(raw_txt)
+            if sc["cues_count"] <= 0:
+                continue
+            lang = detect_subtitle_language(lang_code=tail_code, url=rel, srt_text=raw_txt[:6000])
+            scored_files.append({"path": sp, "_lang": lang, "score": sc})
+        winner_f, ranked_f = pick_best_scored_subtitle(scored_files, preferred_lang=preferred_sub_lang)
+        if winner_f:
+            keep_path = winner_f["path"]
+            top_parts = [f"{(r['_lang'] or 'und').upper()} ({r['score']['cues_count']})" for r in ranked_f[:5]]
+            log(
+                f"🏆 Хамгийн их хадмалтайг сонголоо: {(winner_f['_lang'] or 'und').upper()} "
+                f"({winner_f['score']['cues_count']} мөр) | {len(ranked_f)} хэл шалгалаа — Топ {len(top_parts)}: {', '.join(top_parts)}"
+            )
+            for sp in srt_files:
+                if sp != keep_path:
+                    try:
+                        os.remove(sp)
+                    except Exception:
+                        pass
+            srt_files = [keep_path]
+    elif allowed_sub_langs and srt_files:
         classified: list[tuple[str, str]] = []
         for sp in srt_files:
             # yt-dlp names subtitles like "<base>.en.srt" or "<base>.ja-JP.srt"
@@ -6311,9 +6652,11 @@ def extract_embedded_subtitles_filtered(
     stem: str,
     allowed_langs: Optional[set[str]] = None,
     single_output_path: Optional[str] = None,
+    pick_most: bool = False,
+    preferred_lang: Optional[str] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> list[str]:
-    """Extract embedded soft subtitle track(s) matching allowed_langs (e.g. {'en', 'ja'})."""
+    """Extract embedded soft subtitle track(s) matching allowed_langs (e.g. {'en', 'ja'}), or the single richest track when pick_most=True."""
     log = log_cb or (lambda _m: None)
     meta = probe_video_metadata(video_path)
     subs = meta.get("subtitle_streams") or []
@@ -6326,7 +6669,80 @@ def extract_embedded_subtitles_filtered(
         return []
 
     os.makedirs(output_dir, exist_ok=True)
-    order = {"en": 0, "ja": 1}
+    if pick_most:
+        scored_emb: list[dict] = []
+        try:
+            for s in text_subs:
+                meta_lang = detect_subtitle_language(
+                    label=s.get("title") or "",
+                    lang_code=s.get("language") or "",
+                )
+                tmp_srt = os.path.join(
+                    tempfile.gettempdir(),
+                    f"emb_most_{os.getpid()}_{s.get('index', 0)}_{int(time.time() * 1000)}.srt",
+                )
+                cmd = [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", video_path,
+                    "-map", f"0:{s['index']}",
+                    tmp_srt,
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True, **_subprocess_kwargs())
+                if res.returncode != 0 or not os.path.exists(tmp_srt) or os.path.getsize(tmp_srt) <= 20:
+                    if os.path.exists(tmp_srt):
+                        try:
+                            os.remove(tmp_srt)
+                        except Exception:
+                            pass
+                    continue
+                try:
+                    with open(tmp_srt, "r", encoding="utf-8", errors="replace") as sf:
+                        raw_txt = sf.read()
+                except Exception:
+                    raw_txt = ""
+                sc = score_subtitle_text(raw_txt)
+                if sc["cues_count"] <= 0:
+                    try:
+                        os.remove(tmp_srt)
+                    except Exception:
+                        pass
+                    continue
+                eff_lang = meta_lang
+                if eff_lang == "und":
+                    eff_lang = detect_subtitle_language(srt_text=raw_txt[:6000])
+                scored_emb.append({"tmp_path": tmp_srt, "_lang": eff_lang, "score": sc, "stream": s})
+
+            winner_e, ranked_e = pick_best_scored_subtitle(scored_emb, preferred_lang=preferred_lang)
+            if not winner_e:
+                return []
+            top_parts = [f"{(r['_lang'] or 'und').upper()} ({r['score']['cues_count']})" for r in ranked_e[:5]]
+            w_lang = winner_e["_lang"]
+            if len(ranked_e) > 1:
+                log(
+                    f"🏆 Дотоод хадмалуудаас хамгийн ихийг сонголоо: {(w_lang or 'und').upper()} "
+                    f"({winner_e['score']['cues_count']} мөр) — Топ {len(top_parts)}: {', '.join(top_parts)}"
+                )
+            if single_output_path:
+                dst = single_output_path
+            elif w_lang and w_lang != "und":
+                dst = os.path.join(output_dir, f"{stem}.{w_lang}.srt")
+            else:
+                dst = os.path.join(output_dir, f"{stem}.srt")
+            shutil.move(winner_e["tmp_path"], dst)
+            log(f"✅ Soft subtitle ({w_lang.upper() if w_lang != 'und' else winner_e['stream'].get('language')}) гаргалаа: {os.path.basename(dst)}")
+            return [dst]
+        finally:
+            for item_e in scored_emb:
+                tp = item_e.get("tmp_path")
+                if tp and os.path.exists(tp):
+                    try:
+                        os.remove(tp)
+                    except Exception:
+                        pass
+    if allowed_langs and "es" in allowed_langs and "en" not in allowed_langs:
+        order = {"es": 0, "en": 1, "ja": 2}
+    else:
+        order = {"en": 0, "ja": 1, "es": 2}
 
     # Classify streams by metadata first
     candidates: list[tuple[dict, str]] = []
@@ -6978,7 +7394,12 @@ def translate_srt_file(
     prog({"stage": "done", "done": total, "total": total, "percent": 100.0})
     if failed_batches:
         log(f"⚠️ Зарим хэсэг орчуулагдаж чадаагүй ({failed_batches} багц), үлдсэн нь хадгалагдлаа.")
-    log(f"✅ Монгол SRT амжилттай хадгалагдлаа: {os.path.basename(output_srt)} ({len(translated_cues)} мөр)")
+    _tr_names = {
+        "mn": "Монгол", "es": "Испани", "en": "Англи", "ja": "Япон",
+        "ru": "Орос", "ko": "Солонгос", "fr": "Франц", "de": "Герман",
+    }
+    tgt_label = _tr_names.get((target_lang or "").lower(), (target_lang or "SRT").upper())
+    log(f"✅ {tgt_label} SRT амжилттай хадгалагдлаа: {os.path.basename(output_srt)} ({len(translated_cues)} мөр)")
     return output_srt
 
 
