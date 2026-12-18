@@ -1,6 +1,7 @@
 import os
 import sys
 import glob
+import math
 import shutil
 import subprocess
 import threading
@@ -41,9 +42,412 @@ DEFAULT_SETTINGS = {
     "save_path": os.path.join(os.path.expanduser("~"), "Downloads", "MYTOON"),
     "save_as": "images",
     "workers": "4",
+    "merge_target": "15",
     "skip_existing": True,
     "delete_after_convert": False,
 }
+
+MERGE_TARGET_OPTIONS = ["Үгүй", "10", "15", "20", "30"]
+
+
+def parse_merge_target(raw_value) -> int:
+    """Parse UI merge target option ('Үгүй', '10', '15', '20', '30') into an int (0 = disabled)."""
+    txt = str(raw_value or "").strip()
+    if not txt or txt in ("0", "Үгүй", "Унтраах", "Эхээрээ", "off", "false", "None"):
+        return 0
+    try:
+        val = int(txt)
+        return max(0, min(100, val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _set_windows_hidden(path: str, hidden: bool = True) -> None:
+    """Mark or unmark a file/folder as hidden on Windows without failing on other OSes."""
+    if os.name != "nt" or not os.path.exists(path):
+        return
+    try:
+        attr = 0x02 if hidden else 0x80
+        ctypes.windll.kernel32.SetFileAttributesW(str(path), attr)
+    except Exception:
+        pass
+
+
+def _safe_write_hidden_json(path: str, data: dict) -> None:
+    try:
+        if os.path.exists(path):
+            _set_windows_hidden(path, False)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        _set_windows_hidden(path, True)
+    except Exception:
+        pass
+
+
+def _natural_page_sort_key(filename: str):
+    parts = re.split(r"(\d+)", filename.lower())
+    return [int(p) if p.isdigit() else p for p in parts]
+
+
+def _oriented_image_size(img: Image.Image) -> tuple[int, int]:
+    w, h = img.size
+    try:
+        exif = img.getexif()
+        orient = exif.get(274) if exif else None
+        if orient in (5, 6, 7, 8):
+            return h, w
+    except Exception:
+        pass
+    return w, h
+
+
+def _to_rgb_no_alpha(img: Image.Image) -> Image.Image:
+    """Apply EXIF orientation and convert any image mode cleanly to RGB (white background for alpha)."""
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception:
+        pass
+    if img.mode == "RGB":
+        return img
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        rgba.close()
+        return bg
+    return img.convert("RGB")
+
+
+def _sample_edge_stats(img_path: str, edge: str) -> tuple[float, float]:
+    """Return (mean_luma, std_luma) of a 3px strip at the 'top' or 'bottom' of an image."""
+    try:
+        with Image.open(img_path) as raw:
+            im = _to_rgb_no_alpha(raw)
+            w, h = im.size
+            strip_h = min(3, max(1, h))
+            box = (0, 0, w, strip_h) if edge == "top" else (0, max(0, h - strip_h), w, h)
+            strip = im.crop(box).convert("L")
+            if strip.width > 128:
+                strip = strip.resize((128, strip.height), Image.Resampling.BILINEAR)
+            pixels = list(strip.getdata())
+            strip.close()
+            if im is not raw:
+                im.close()
+            if not pixels:
+                return 255.0, 0.0
+            n = len(pixels)
+            mean = sum(pixels) / n
+            var = sum((p - mean) ** 2 for p in pixels) / n
+            return mean, math.sqrt(var)
+    except Exception:
+        return 128.0, 40.0
+
+
+def _find_clean_cut_y(canvas: Image.Image, target_y: int, search_radius: int = 350) -> int:
+    """Find the lowest-variance horizontal gutter row near target_y to avoid slicing art/bubbles."""
+    h = canvas.height
+    y0 = max(1, target_y - search_radius)
+    y1 = min(h - 1, target_y + search_radius)
+    if y1 <= y0:
+        return max(1, min(h - 1, target_y))
+    band = canvas.crop((0, y0, canvas.width, y1 + 1)).convert("L")
+    sample_w = min(128, max(16, band.width))
+    if band.width != sample_w:
+        band = band.resize((sample_w, band.height), Image.Resampling.BILINEAR)
+    raw = band.tobytes()
+    band.close()
+    best_y = target_y
+    best_score = float("inf")
+    rows = y1 - y0 + 1
+    for r in range(rows):
+        row_bytes = raw[r * sample_w : (r + 1) * sample_w]
+        mean = sum(row_bytes) / sample_w
+        var = sum((b - mean) ** 2 for b in row_bytes) / sample_w
+        std = math.sqrt(var)
+        cur_y = y0 + r
+        dist_pen = abs(cur_y - target_y) / max(1.0, float(search_radius)) * 6.0
+        score = std + dist_pen
+        if score < best_score:
+            best_score = score
+            best_y = cur_y
+            if std < 1.5 and abs(cur_y - target_y) <= 20:
+                break
+    return best_y
+
+
+def _partition_heights_optimal(
+    heights: list[int],
+    target_count: int,
+    max_slice_height: int,
+    seam_costs: dict[int, float] | None = None,
+) -> list[tuple[int, int]]:
+    """Partition N image heights into K height-balanced contiguous groups, preferring clean panel gutters."""
+    n = len(heights)
+    if n == 0:
+        return []
+    total_h = sum(heights)
+    min_safe_k = max(1, math.ceil(total_h / max(1, max_slice_height)))
+    k = max(min(target_count, n), min(min_safe_k, n))
+    if k <= 1:
+        return [(0, n)]
+    if k >= n:
+        return [(i, i + 1) for i in range(n)]
+
+    prefix = [0] * (n + 1)
+    for i, h in enumerate(heights):
+        prefix[i + 1] = prefix[i] + h
+    ideal = max(1.0, total_h / k)
+    sc_map = seam_costs or {}
+
+    # Fast greedy fallback only for extraordinarily huge chapters (> 400 raw images)
+    if n > 400:
+        groups: list[tuple[int, int]] = []
+        start = 0
+        for g_idx in range(k):
+            rem_groups = k - g_idx
+            if rem_groups == 1:
+                groups.append((start, n))
+                break
+            goal = prefix[start] + (total_h - prefix[start]) / rem_groups
+            best_end = start + 1
+            best_diff = float("inf")
+            max_end = n - (rem_groups - 1)
+            for end in range(start + 1, max_end + 1):
+                gh = prefix[end] - prefix[start]
+                diff = abs(prefix[end] - goal) + sc_map.get(end, 0.0) * ideal * 0.4
+                if gh > max_slice_height and end > start + 1:
+                    break
+                if diff < best_diff:
+                    best_diff = diff
+                    best_end = end
+                elif prefix[end] > goal:
+                    break
+            groups.append((start, best_end))
+            start = best_end
+        return groups
+
+    INF = 1e18
+    dp = [[INF] * (n + 1) for _ in range(k + 1)]
+    parent = [[-1] * (n + 1) for _ in range(k + 1)]
+    dp[0][0] = 0.0
+
+    for g in range(1, k + 1):
+        min_end = g
+        max_end = n - (k - g)
+        for end in range(min_end, max_end + 1):
+            seam_c = sc_map.get(end, 0.0) if end < n else 0.0
+            best_val = INF
+            best_a = -1
+            # Walk backwards from end - 1 down to g - 1; break early once group is way too tall
+            for a in range(end - 1, g - 2, -1):
+                prev_cost = dp[g - 1][a]
+                if prev_cost >= INF:
+                    continue
+                gh = prefix[end] - prefix[a]
+                ratio_err = (gh - ideal) / ideal
+                cost = prev_cost + (ratio_err * ratio_err) + seam_c
+                if gh > max_slice_height:
+                    cost += 1e6 + (gh - max_slice_height)
+                if cost < best_val:
+                    best_val = cost
+                    best_a = a
+                if gh > max(ideal * 2.8, max_slice_height) and best_a != -1:
+                    break
+            dp[g][end] = best_val
+            parent[g][end] = best_a
+
+    # Reconstruct optimal boundaries
+    groups_rev: list[tuple[int, int]] = []
+    cur = n
+    for g in range(k, 0, -1):
+        prev = parent[g][cur]
+        if prev < 0:
+            prev = max(0, cur - 1)
+        groups_rev.append((prev, cur))
+        cur = prev
+    groups_rev.reverse()
+    return groups_rev
+
+
+def merge_and_split_chapter_images(
+    src_dir: str,
+    dst_dir: str,
+    target_count: int,
+    cancel_event: threading.Event | None = None,
+    log_cb=None,
+) -> tuple[int, list[str]]:
+    """
+    Vertically stitch many chapter images from src_dir and divide them into ~target_count
+    balanced, high-quality JPEG strips saved cleanly as page_001.jpg .. page_NNN.jpg in dst_dir.
+    Uses streaming single-strip memory allocation so even 150+ image chapters stay low-RAM.
+    """
+    if target_count <= 0 or not os.path.isdir(src_dir):
+        return 0, []
+
+    raw_names = [
+        fn for fn in os.listdir(src_dir)
+        if fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"))
+        and not fn.endswith(".part")
+    ]
+    raw_names.sort(key=_natural_page_sort_key)
+    if len(raw_names) <= target_count:
+        return 0, []
+
+    # Pass 1: Fast lazy header scan (dimensions only, minimal RAM)
+    valid_items: list[tuple[str, int, int]] = []
+    width_weight: dict[int, int] = {}
+    for fn in raw_names:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelled()
+        full_p = os.path.join(src_dir, fn)
+        try:
+            with Image.open(full_p) as im:
+                w, h = _oriented_image_size(im)
+            if w > 0 and h > 0:
+                valid_items.append((full_p, w, h))
+                width_weight[w] = width_weight.get(w, 0) + h
+        except Exception:
+            continue
+
+    if len(valid_items) <= target_count:
+        return 0, []
+
+    # Choose the dominant reader width (by cumulative height) so stray ads/credits don't distort panel width
+    target_width = max(width_weight.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    norm_heights = [
+        h if w == target_width else max(1, int(round(h * target_width / w)))
+        for (_p, w, h) in valid_items
+    ]
+    # Keep every output image safely under JPEG's 65,500px limit AND Pillow's decompression bomb limit
+    max_slice_height = min(55000, max(12000, 65_000_000 // max(1, target_width)))
+
+    # Optional fast gutter-awareness on candidate cut boundaries near ideal heights
+    seam_costs: dict[int, float] = {}
+    n_items = len(valid_items)
+    total_h = sum(norm_heights)
+    if n_items <= 180 and target_count > 1:
+        prefix_h = [0] * (n_items + 1)
+        for i, nh in enumerate(norm_heights):
+            prefix_h[i + 1] = prefix_h[i] + nh
+        eff_k = max(min(target_count, n_items), min(max(1, math.ceil(total_h / max_slice_height)), n_items))
+        ideal_h = total_h / max(1, eff_k)
+        cand_boundaries: set[int] = set()
+        for cut_idx in range(1, eff_k):
+            goal_y = ideal_h * cut_idx
+            # Find boundary closest to goal_y and include ±2 neighbors
+            nearest = min(range(1, n_items), key=lambda b: abs(prefix_h[b] - goal_y))
+            for nb in range(max(1, nearest - 2), min(n_items, nearest + 3)):
+                cand_boundaries.add(nb)
+        edge_cache: dict[tuple[int, str], tuple[float, float]] = {}
+        for b in sorted(cand_boundaries):
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled()
+            if (b - 1, "bottom") not in edge_cache:
+                edge_cache[(b - 1, "bottom")] = _sample_edge_stats(valid_items[b - 1][0], "bottom")
+            if (b, "top") not in edge_cache:
+                edge_cache[(b, "top")] = _sample_edge_stats(valid_items[b][0], "top")
+            m1, s1 = edge_cache[(b - 1, "bottom")]
+            m2, s2 = edge_cache[(b, "top")]
+            avg_std = 0.5 * (s1 + s2)
+            mean_diff = abs(m1 - m2)
+            if avg_std < 8.0 and mean_diff < 18.0:
+                seam_costs[b] = 0.0
+            else:
+                seam_costs[b] = min(0.14, ((avg_std + mean_diff * 0.35) / 45.0) * 0.14)
+
+    groups = _partition_heights_optimal(norm_heights, target_count, max_slice_height, seam_costs=seam_costs)
+
+    stage_dir = os.path.join(dst_dir, ".merged_tmp")
+    if os.path.isdir(stage_dir):
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    os.makedirs(stage_dir, exist_ok=True)
+    _set_windows_hidden(stage_dir, True)
+
+    out_files: list[str] = []
+    out_idx = 1
+    try:
+        for start_i, end_i in groups:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled()
+            group_h = sum(norm_heights[start_i:end_i])
+            if group_h <= 0:
+                continue
+            canvas = Image.new("RGB", (target_width, group_h), (255, 255, 255))
+            try:
+                y_cur = 0
+                for idx_img in range(start_i, end_i):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadCancelled()
+                    p_img, _ow, _oh = valid_items[idx_img]
+                    nh = norm_heights[idx_img]
+                    with Image.open(p_img) as raw_im:
+                        rgb = _to_rgb_no_alpha(raw_im)
+                        try:
+                            if rgb.width != target_width or rgb.height != nh:
+                                resized = rgb.resize((target_width, nh), Image.Resampling.LANCZOS)
+                                canvas.paste(resized, (0, y_cur))
+                                resized.close()
+                            else:
+                                canvas.paste(rgb, (0, y_cur))
+                        finally:
+                            if rgb is not raw_im:
+                                rgb.close()
+                    y_cur += nh
+
+                # Save either directly or with safe gutter sub-splitting if a single image/group exceeds JPEG cap
+                if group_h <= max_slice_height:
+                    fname = f"page_{out_idx:03d}.jpg"
+                    canvas.save(
+                        os.path.join(stage_dir, fname),
+                        format="JPEG", quality=92, subsampling=0, optimize=True,
+                    )
+                    out_files.append(fname)
+                    out_idx += 1
+                else:
+                    sub_parts = max(2, math.ceil(group_h / max_slice_height))
+                    sub_y = 0
+                    for sp in range(sub_parts):
+                        if sp == sub_parts - 1:
+                            cut_y = group_h
+                        else:
+                            rem = sub_parts - sp
+                            ideal_cut = sub_y + int((group_h - sub_y) / rem)
+                            cut_y = _find_clean_cut_y(canvas, ideal_cut, search_radius=350)
+                            cut_y = max(sub_y + 1, min(group_h - 1, cut_y))
+                        chunk = canvas.crop((0, sub_y, target_width, cut_y))
+                        try:
+                            fname = f"page_{out_idx:03d}.jpg"
+                            chunk.save(
+                                os.path.join(stage_dir, fname),
+                                format="JPEG", quality=92, subsampling=0, optimize=True,
+                            )
+                            out_files.append(fname)
+                            out_idx += 1
+                        finally:
+                            chunk.close()
+                        sub_y = cut_y
+            finally:
+                canvas.close()
+
+        # Atomically replace old page_* images in dst_dir with the freshly merged files
+        if out_files:
+            for existing in os.listdir(dst_dir):
+                low = existing.lower()
+                if low.startswith("page_") and low.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")):
+                    try:
+                        os.remove(os.path.join(dst_dir, existing))
+                    except OSError:
+                        pass
+            for fn in out_files:
+                shutil.move(os.path.join(stage_dir, fn), os.path.join(dst_dir, fn))
+        return len(out_files), out_files
+    finally:
+        if os.path.isdir(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 class DownloadCancelled(Exception):
@@ -416,15 +820,45 @@ class WebtoonDownloaderGUI(ctk.CTk):
         self.workers_combo.set(str(self.settings.get("workers", "4")))
         self.workers_combo.grid(row=7, column=0, padx=14, pady=(0, 10), sticky="ew")
 
+        # Image Merge & Split Control
+        self.merge_label = ctk.CTkLabel(
+            self.settings_card, text="Олон зургийг нэгтгэж хуваах (Зургийн тоо):", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#CBD5E1"
+        )
+        self.merge_label.grid(row=8, column=0, padx=14, pady=(0, 4), sticky="w")
+
+        saved_merge = str(self.settings.get("merge_target", DEFAULT_SETTINGS["merge_target"]))
+        if saved_merge not in MERGE_TARGET_OPTIONS:
+            saved_merge = DEFAULT_SETTINGS["merge_target"]
+        self.merge_target_combo = ctk.CTkSegmentedButton(
+            self.settings_card, values=MERGE_TARGET_OPTIONS, height=32, corner_radius=8,
+            fg_color="#090B10", selected_color=self.UCHIHA_RED,
+            selected_hover_color=self.UCHIHA_DARK_RED, unselected_color="#090B10",
+            unselected_hover_color=self.SURFACE_ELEVATED,
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            command=lambda _v: self.save_settings()
+        )
+        self.merge_target_combo.set(saved_merge)
+        self.merge_target_combo.grid(row=9, column=0, padx=14, pady=(0, 3), sticky="ew")
+
+        self.merge_hint_label = ctk.CTkLabel(
+            self.settings_card,
+            text="Жишээ нь 54 зурагтай бол нэгтгээд 10 эсвэл 15 зураг болгоно",
+            anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            text_color=self.TEXT_MUTED,
+        )
+        self.merge_hint_label.grid(row=10, column=0, padx=14, pady=(0, 10), sticky="w")
+
         # Save Path Row
         self.path_title_label = ctk.CTkLabel(
             self.settings_card, text="Хадгалах хавтас:", anchor="w",
             font=ctk.CTkFont(family="Segoe UI", size=12), text_color="#CBD5E1"
         )
-        self.path_title_label.grid(row=8, column=0, padx=14, pady=(0, 4), sticky="w")
+        self.path_title_label.grid(row=11, column=0, padx=14, pady=(0, 4), sticky="w")
 
         self.path_frame = ctk.CTkFrame(self.settings_card, fg_color="transparent")
-        self.path_frame.grid(row=9, column=0, padx=14, pady=(0, 10), sticky="ew")
+        self.path_frame.grid(row=12, column=0, padx=14, pady=(0, 10), sticky="ew")
         self.path_frame.grid_columnconfigure(0, weight=1)
 
         self.path_entry = ctk.CTkEntry(
@@ -446,7 +880,7 @@ class WebtoonDownloaderGUI(ctk.CTk):
 
         # Switches for Resume & Cleanup
         self.options_frame = ctk.CTkFrame(self.settings_card, fg_color="transparent")
-        self.options_frame.grid(row=10, column=0, padx=14, pady=(2, 14), sticky="ew")
+        self.options_frame.grid(row=13, column=0, padx=14, pady=(2, 14), sticky="ew")
         self.options_frame.grid_columnconfigure(0, weight=1)
 
         self.skip_existing_var = ctk.BooleanVar(value=bool(self.settings.get("skip_existing", True)))
@@ -757,6 +1191,7 @@ class WebtoonDownloaderGUI(ctk.CTk):
                 "save_path": self.path_entry.get().strip() or DEFAULT_SETTINGS["save_path"],
                 "save_as": self.format_combo.get(),
                 "workers": self.workers_combo.get(),
+                "merge_target": self.merge_target_combo.get(),
                 "skip_existing": bool(self.skip_existing_var.get()),
                 "delete_after_convert": bool(self.delete_after_var.get()),
             })
@@ -2239,6 +2674,7 @@ class WebtoonDownloaderGUI(ctk.CTk):
             self.current_workers = max(1, min(32, int(self.workers_combo.get())))
         except (TypeError, ValueError):
             self.current_workers = 4
+        self.current_merge_target = parse_merge_target(self.merge_target_combo.get())
         self.current_skip_existing = bool(self.skip_existing_var.get())
         self.current_delete_after = bool(self.delete_after_var.get())
         self.save_settings()
@@ -2445,19 +2881,124 @@ class WebtoonDownloaderGUI(ctk.CTk):
     # ------------------------------------------------------------------
     def download_chapter(self, series_folder, ch_num, image_urls, ch_url, headers, min_bytes=1000):
         self.check_cancel()
-        self.after(0, lambda c=ch_num, n=len(image_urls): self.log(f"Бүлэг {c}: Нийт {n} зураг оллоо. Татаж байна..."))
         ch_folder = os.path.join(series_folder, f"Chapter {ch_num}")
         os.makedirs(ch_folder, exist_ok=True)
-        if not self.current_skip_existing:
-            self.clear_old_page_images(ch_folder)
-        count = self.download_chapter_images(image_urls, ch_url, ch_folder, headers,
-                                             max_workers=self.current_workers, min_bytes=min_bytes,
-                                             ch_label=f"(#{ch_num})")
+
+        merge_target = getattr(self, "current_merge_target", 0)
+        will_merge = merge_target > 0 and len(image_urls) > merge_target
+        meta_path = os.path.join(ch_folder, ".merge_meta.json")
+        raw_dir = os.path.join(ch_folder, ".raw_pages")
+
+        # Fast Resume skip if this chapter was already merged with the exact same target
+        if will_merge and getattr(self, "current_skip_existing", False) and os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    meta = json.load(mf)
+                saved_files = meta.get("files") or []
+                if (
+                    meta.get("source_count") == len(image_urls)
+                    and meta.get("target_count") == merge_target
+                    and saved_files
+                    and all(
+                        os.path.isfile(os.path.join(ch_folder, fn))
+                        and os.path.getsize(os.path.join(ch_folder, fn)) >= min_bytes
+                        for fn in saved_files
+                    )
+                ):
+                    self.report_image_progress(len(image_urls), len(image_urls), f"(#{ch_num})")
+                    if self.current_save_as in ("cbz", "zip", "pdf"):
+                        self.convert_chapter_format(ch_folder, self.current_save_as, ch_num, series_folder)
+                    self.after(0, lambda c=ch_num, out_n=len(saved_files): self.log(
+                        f"Бүлэг {c}: аль хэдийн нэгтгэж хадгалсан байна ({out_n} зураг) — алгаслаа."
+                    ))
+                    return True
+            except Exception:
+                pass
+
+        self.after(0, lambda c=ch_num, n=len(image_urls): self.log(f"Бүлэг {c}: Нийт {n} зураг оллоо. Татаж байна..."))
+
+        if will_merge:
+            os.makedirs(raw_dir, exist_ok=True)
+            _set_windows_hidden(raw_dir, True)
+            if not getattr(self, "current_skip_existing", False):
+                self.clear_old_page_images(raw_dir)
+            elif not os.path.isfile(meta_path):
+                # Reuse previously downloaded unmerged raw pages in ch_folder without re-downloading!
+                for fn in os.listdir(ch_folder):
+                    low = fn.lower()
+                    if low.startswith("page_") and low.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) and not low.endswith(".part"):
+                        src_p = os.path.join(ch_folder, fn)
+                        dst_p = os.path.join(raw_dir, fn)
+                        if not os.path.exists(dst_p):
+                            try:
+                                shutil.move(src_p, dst_p)
+                            except OSError:
+                                pass
+            dl_target_dir = raw_dir
+        else:
+            # If ch_folder previously held merged strips (or Resume is OFF), wipe them cleanly
+            if os.path.isfile(meta_path) or not getattr(self, "current_skip_existing", False):
+                self.clear_old_page_images(ch_folder)
+            if os.path.isdir(raw_dir):
+                shutil.rmtree(raw_dir, ignore_errors=True)
+            dl_target_dir = ch_folder
+
+        count = self.download_chapter_images(
+            image_urls, ch_url, dl_target_dir, headers,
+            max_workers=self.current_workers, min_bytes=min_bytes,
+            ch_label=f"(#{ch_num})",
+        )
         if count <= 0:
+            if will_merge and os.path.isdir(raw_dir):
+                shutil.rmtree(raw_dir, ignore_errors=True)
             return False
+
+        merged_count = 0
+        if will_merge:
+            if count > merge_target:
+                self.after(0, lambda c=ch_num, cnt=count, t=merge_target: self.log(
+                    f"Бүлэг {c}: {cnt} зургийг нэгтгэж {t} зураг болгон хувааж байна..."
+                ))
+                merged_count, out_files = merge_and_split_chapter_images(
+                    raw_dir,
+                    ch_folder,
+                    target_count=merge_target,
+                    cancel_event=self.cancel_event,
+                    log_cb=lambda m: self.after(0, self.log, m),
+                )
+                if merged_count > 0:
+                    _safe_write_hidden_json(meta_path, {
+                        "source_count": len(image_urls),
+                        "downloaded_count": count,
+                        "target_count": merge_target,
+                        "output_count": merged_count,
+                        "files": out_files,
+                    })
+                    shutil.rmtree(raw_dir, ignore_errors=True)
+                else:
+                    # Fallback if fewer valid images than target remained
+                    self.clear_old_page_images(ch_folder)
+                    for fn in sorted(os.listdir(raw_dir)):
+                        if fn.lower().startswith("page_") and not fn.endswith(".part"):
+                            shutil.move(os.path.join(raw_dir, fn), os.path.join(ch_folder, fn))
+                    shutil.rmtree(raw_dir, ignore_errors=True)
+            else:
+                self.clear_old_page_images(ch_folder)
+                for fn in sorted(os.listdir(raw_dir)):
+                    if fn.lower().startswith("page_") and not fn.endswith(".part"):
+                        shutil.move(os.path.join(raw_dir, fn), os.path.join(ch_folder, fn))
+                shutil.rmtree(raw_dir, ignore_errors=True)
+
         if self.current_save_as in ("cbz", "zip", "pdf"):
             self.convert_chapter_format(ch_folder, self.current_save_as, ch_num, series_folder)
-        self.after(0, lambda c=ch_num, cnt=count, n=len(image_urls): self.log(f"Бүлэг {c} амжилттай: {cnt}/{n} зураг."))
+        if merged_count > 0:
+            self.after(0, lambda c=ch_num, cnt=count, n=len(image_urls), mc=merged_count: self.log(
+                f"Бүлэг {c} амжилттай: {cnt}/{n} зураг → нэгтгэж {mc} зураг болголоо."
+            ))
+        else:
+            self.after(0, lambda c=ch_num, cnt=count, n=len(image_urls): self.log(
+                f"Бүлэг {c} амжилттай: {cnt}/{n} зураг."
+            ))
         return True
 
     def finish_download(self, downloaded_any, folder=None, fail_msg=None):
@@ -2702,6 +3243,13 @@ class WebtoonDownloaderGUI(ctk.CTk):
     def clear_old_page_images(self, ch_folder):
         if not os.path.isdir(ch_folder):
             return
+        meta_path = os.path.join(ch_folder, ".merge_meta.json")
+        if os.path.exists(meta_path):
+            _set_windows_hidden(meta_path, False)
+            try:
+                os.remove(meta_path)
+            except Exception:
+                pass
         for name in os.listdir(ch_folder):
             lower = name.lower()
             if not lower.startswith("page_"):
